@@ -1,0 +1,465 @@
+#lang racket/base
+
+;;; mlx.rkt — Ergonomic Racket interface to MLX
+;;;
+;;; Wraps the raw C FFI into idiomatic Racket.
+;;; All arrays are automatically freed via will executors.
+
+(require racket/match
+         racket/list
+         ffi/unsafe
+         "mlx-c-ffi.rkt")
+
+(provide (all-defined-out))
+
+;; ============================================================
+;; Automatic resource management
+;; ============================================================
+
+(define mlx-guardian (make-will-executor))
+
+;; Background thread draining the will executor
+(void
+ (thread
+  (lambda ()
+    (let loop ()
+      (will-execute mlx-guardian)
+      (loop)))))
+
+(define (register-array! p)
+  (will-register mlx-guardian p
+                 (lambda (p) (mlx_array_free p)))
+  p)
+
+;; ============================================================
+;; Default stream (GPU)
+;; ============================================================
+
+(define gpu-stream (mlx_default_gpu_stream_new))
+(define cpu-stream (mlx_default_cpu_stream_new))
+(define default-stream gpu-stream)
+
+;; ============================================================
+;; Helper: int* buffer from list
+;; ============================================================
+
+(define (list->int-ptr lst)
+  (define n (length lst))
+  (define buf (malloc _int n))
+  (for ([v (in-list lst)]
+        [i (in-naturals)])
+    (ptr-set! buf _int i v))
+  buf)
+
+(define (list->size-ptr lst)
+  (define n (length lst))
+  (define buf (malloc _size n))
+  (for ([v (in-list lst)]
+        [i (in-naturals)])
+    (ptr-set! buf _size i v))
+  buf)
+
+;; Read shape from array
+(define (mx-shape arr)
+  (define nd (mlx_array_ndim arr))
+  (define sp (mlx_array_shape arr))
+  (for/list ([i (in-range nd)])
+    (ptr-ref sp _int i)))
+
+(define (mx-ndim arr) (mlx_array_ndim arr))
+(define (mx-size arr) (mlx_array_size arr))
+(define (mx-dtype arr) (mlx_array_dtype arr))
+
+;; ============================================================
+;; Array creation
+;; ============================================================
+
+(define (mx-from-float v)
+  (register-array! (mlx_array_new_float (exact->inexact v))))
+
+(define (mx-from-int v)
+  (register-array! (mlx_array_new_int v)))
+
+(define (mx-from-bool v)
+  (register-array! (mlx_array_new_bool v)))
+
+;; Create array from a flat list of floats + shape
+(define (mx-array data shape #:dtype [dtype 'float32])
+  (define n (length data))
+  (define element-size
+    (case dtype
+      [(float32) 4] [(float16) 2] [(bfloat16) 2]
+      [(int32) 4] [(int64) 8] [(uint32) 4]
+      [(bool) 1] [(int8) 1] [(uint8) 1]
+      [else 4]))
+  (define ctype
+    (case dtype
+      [(float32) _float] [(float16) _uint16] [(bfloat16) _uint16]
+      [(int32) _int32] [(int64) _int64] [(uint32) _uint32]
+      [(bool) _stdbool] [(int8) _int8] [(uint8) _uint8]
+      [else _float]))
+  (define buf (malloc ctype n))
+  (for ([v (in-list data)]
+        [i (in-naturals)])
+    (ptr-set! buf ctype i v))
+  (define shape-buf (list->int-ptr shape))
+  (register-array!
+   (mlx_array_new_data buf shape-buf (length shape) dtype)))
+
+;; ============================================================
+;; Eval & inspect
+;; ============================================================
+
+(define (mx-eval! . arrs)
+  (define vec (mlx_vector_array_new))
+  (for ([a (in-list arrs)])
+    (mlx_vector_array_append_value vec a))
+  (mlx_eval vec)
+  (mlx_vector_array_free vec)
+  (void))
+
+(define (mx-item-float arr)
+  (mx-eval! arr)
+  (define buf (malloc _float))
+  (mlx_array_item_float32 buf arr)
+  (ptr-ref buf _float))
+
+(define (mx-item-int arr)
+  (mx-eval! arr)
+  (define buf (malloc _int32))
+  (mlx_array_item_int32 buf arr)
+  (ptr-ref buf _int32))
+
+;; Print array description
+(define (mx-print arr)
+  (mx-eval! arr)
+  ;; mlx_array_tostring takes mlx_string* (pointer to struct {void*})
+  ;; We allocate space for the struct and pass its address
+  (define str-buf (malloc _pointer))  ; space for mlx_string.ctx
+  (ptr-set! str-buf _pointer #f)     ; initialize to null
+  (mlx_array_tostring str-buf arr)
+  ;; str-buf now contains the mlx_string struct (its ctx field)
+  (define str-handle (ptr-ref str-buf _pointer))
+  (define result (mlx_string_data str-handle))
+  (mlx_string_free str-handle)
+  result)
+
+;; ============================================================
+;; Helper: call an FFI op and extract the result array
+;; ============================================================
+
+;; All mlx ops write into an mlx_array* (pointer to struct {void*}).
+;; We allocate space for the ctx pointer, pass it, then read back.
+(define (make-result-buf)
+  (define buf (malloc _pointer))
+  (ptr-set! buf _pointer #f)
+  buf)
+
+(define (read-result buf)
+  (register-array! (ptr-ref buf _pointer)))
+
+;; ============================================================
+;; Unary ops
+;; ============================================================
+
+(define-syntax-rule (define-mx-unary name ffi-fn)
+  (define (name a)
+    (define res (make-result-buf))
+    (ffi-fn res a default-stream)
+    (read-result res)))
+
+(define-mx-unary mx-exp mlx_exp*)
+(define-mx-unary mx-log mlx_log*)
+(define-mx-unary mx-sqrt mlx_sqrt*)
+(define-mx-unary mx-rsqrt mlx_rsqrt*)
+(define-mx-unary mx-abs mlx_abs*)
+(define-mx-unary mx-neg mlx_negative*)
+(define-mx-unary mx-sigmoid mlx_sigmoid*)
+(define-mx-unary mx-tanh mlx_tanh*)
+(define-mx-unary mx-sin mlx_sin*)
+(define-mx-unary mx-cos mlx_cos*)
+(define-mx-unary mx-square mlx_square*)
+(define-mx-unary mx-recip mlx_reciprocal*)
+(define-mx-unary mx-not mlx_logical_not*)
+
+;; ============================================================
+;; Binary ops
+;; ============================================================
+
+(define-syntax-rule (define-mx-binary name ffi-fn)
+  (define (name a b)
+    (define res (make-result-buf))
+    (ffi-fn res a b default-stream)
+    (read-result res)))
+
+(define-mx-binary mx+ mlx_add*)
+(define-mx-binary mx- mlx_subtract*)
+(define-mx-binary mx* mlx_multiply*)
+(define-mx-binary mx/ mlx_divide*)
+(define-mx-binary mx-matmul mlx_matmul*)
+(define-mx-binary mx-max2 mlx_maximum*)
+(define-mx-binary mx-min2 mlx_minimum*)
+(define-mx-binary mx-eq mlx_equal*)
+
+;; where (3 inputs)
+(define (mx-where cond a b)
+  (define res (make-result-buf))
+  (mlx_where* res cond a b default-stream)
+  (read-result res))
+
+;; ============================================================
+;; Shape ops
+;; ============================================================
+
+(define (mx-reshape arr shape)
+  (define res (make-result-buf))
+  (define sp (list->int-ptr shape))
+  (mlx_reshape* res arr sp (length shape) default-stream)
+  (read-result res))
+
+(define (mx-transpose arr [axes #f])
+  (define res (make-result-buf))
+  (if axes
+      (let ([ap (list->int-ptr axes)])
+        (mlx_transpose_axes* res arr ap (length axes) default-stream))
+      (mlx_transpose* res arr default-stream))
+  (read-result res))
+
+(define (mx-expand-dims arr axis)
+  (define res (make-result-buf))
+  (mlx_expand_dims* res arr axis default-stream)
+  (read-result res))
+
+(define (mx-squeeze arr axis)
+  (define res (make-result-buf))
+  (mlx_squeeze_axis* res arr axis default-stream)
+  (read-result res))
+
+(define (mx-broadcast-to arr shape)
+  (define res (make-result-buf))
+  (define sp (list->int-ptr shape))
+  (mlx_broadcast_to* res arr sp (length shape) default-stream)
+  (read-result res))
+
+(define (mx-astype arr dtype)
+  (define res (make-result-buf))
+  (mlx_astype* res arr dtype default-stream)
+  (read-result res))
+
+;; ============================================================
+;; Reduction ops
+;; ============================================================
+
+(define (mx-sum arr #:axis [axis #f] #:keepdims [keepdims #f])
+  (define res (make-result-buf))
+  (if axis
+      (mlx_sum_axis* res arr axis keepdims default-stream)
+      (mlx_sum* res arr keepdims default-stream))
+  (read-result res))
+
+(define (mx-argmax arr #:axis [axis -1] #:keepdims [keepdims #f])
+  (define res (make-result-buf))
+  (mlx_argmax_axis* res arr axis keepdims default-stream)
+  (read-result res))
+
+;; ============================================================
+;; Indexing ops
+;; ============================================================
+
+(define (mx-take arr indices axis)
+  (define res (make-result-buf))
+  (mlx_take* res arr indices axis default-stream)
+  (read-result res))
+
+(define (mx-take-along-axis arr indices axis)
+  (define res (make-result-buf))
+  (mlx_take_along_axis* res arr indices axis default-stream)
+  (read-result res))
+
+(define (mx-slice arr starts stops [strides #f])
+  (define n (length starts))
+  (define sp (list->int-ptr starts))
+  (define ep (list->int-ptr stops))
+  (define tp (if strides
+                 (list->int-ptr strides)
+                 (list->int-ptr (make-list n 1))))
+  (define res (make-result-buf))
+  (mlx_slice* res arr sp n ep n tp n default-stream)
+  (read-result res))
+
+;; ============================================================
+;; Creation ops
+;; ============================================================
+
+(define (mx-zeros shape #:dtype [dtype 'float32])
+  (define res (make-result-buf))
+  (define sp (list->int-ptr shape))
+  (mlx_zeros* res sp (length shape) dtype default-stream)
+  (read-result res))
+
+(define (mx-ones shape #:dtype [dtype 'float32])
+  (define res (make-result-buf))
+  (define sp (list->int-ptr shape))
+  (mlx_ones* res sp (length shape) dtype default-stream)
+  (read-result res))
+
+(define (mx-arange start stop [step 1.0] #:dtype [dtype 'float32])
+  (define res (make-result-buf))
+  (mlx_arange* res
+               (exact->inexact start)
+               (exact->inexact stop)
+               (exact->inexact step)
+               dtype default-stream)
+  (read-result res))
+
+;; ============================================================
+;; Concatenate
+;; ============================================================
+
+(define (mx-concatenate arrays axis)
+  (define vec (mlx_vector_array_new))
+  (for ([a (in-list arrays)])
+    (mlx_vector_array_append_value vec a))
+  (define res (make-result-buf))
+  (mlx_concatenate_axis* res vec axis default-stream)
+  (mlx_vector_array_free vec)
+  (read-result res))
+
+;; ============================================================
+;; Softmax
+;; ============================================================
+
+(define (mx-softmax arr #:axis [axis -1])
+  (define res (make-result-buf))
+  (mlx_softmax_axis* res arr axis #f default-stream)
+  (read-result res))
+
+;; ============================================================
+;; Cumsum
+;; ============================================================
+
+(define (mx-cumsum arr #:axis [axis 0] #:reverse [rev #f] #:inclusive [inc #t])
+  (define res (make-result-buf))
+  (mlx_cumsum* res arr axis rev inc default-stream)
+  (read-result res))
+
+;; ============================================================
+;; Fast ops
+;; ============================================================
+
+(define (mx-rms-norm x weight eps)
+  (define res (make-result-buf))
+  (mlx_fast_rms_norm* res x
+                      (or weight (mlx_array_new))
+                      (exact->inexact eps)
+                      default-stream)
+  (read-result res))
+
+(define (mx-rope x dims
+                 #:traditional [traditional #f]
+                 #:base [base #f]
+                 #:scale [scale 1.0]
+                 #:offset [offset 0])
+  (define res (make-result-buf))
+  (mlx_fast_rope* res x dims traditional
+                  (make-optional-float base)
+                  (exact->inexact scale)
+                  offset
+                  (mlx_array_new)  ; no custom freqs
+                  default-stream)
+  (read-result res))
+
+(define (mx-sdpa queries keys values scale
+                 #:mask [mask #f]
+                 #:mask-mode [mask-mode "none"])
+  (define res (make-result-buf))
+  (mlx_fast_scaled_dot_product_attention*
+   res queries keys values
+   (exact->inexact scale)
+   mask-mode
+   (or mask (mlx_array_new))
+   (mlx_array_new)  ; no sinks
+   default-stream)
+  (read-result res))
+
+;; ============================================================
+;; Quantized matmul
+;; ============================================================
+
+(define (mx-quantized-matmul x w scales biases
+                             #:transpose [trans #t]
+                             #:group-size [gs 64]
+                             #:bits [bits 6]
+                             #:mode [mode "default"])
+  (define res (make-result-buf))
+  (mlx_quantized_matmul* res x w scales biases trans
+                         (make-optional-int gs)
+                         (make-optional-int bits)
+                         mode
+                         default-stream)
+  (read-result res))
+
+;; ============================================================
+;; Dequantize
+;; ============================================================
+
+(define (mx-dequantize w scales biases
+                       #:group-size [gs 64]
+                       #:bits [bits 6])
+  (define res (make-result-buf))
+  (mlx_dequantize* res w scales biases
+                   (make-optional-int gs)
+                   (make-optional-int bits)
+                   default-stream)
+  (read-result res))
+
+;; ============================================================
+;; I/O — load safetensors
+;; ============================================================
+
+;; Returns a hash: string -> mlx_array handle
+(define (mx-load-safetensors filename)
+  ;; Allocate space for the output map handles (each is struct {void*})
+  (define map-arr-buf (malloc _pointer))
+  (define map-str-buf (malloc _pointer))
+  ;; Initialize with empty maps
+  (ptr-set! map-arr-buf _pointer (mlx_map_string_to_array_new))
+  (ptr-set! map-str-buf _pointer (mlx_map_string_to_string_new))
+  (define rc (mlx_load_safetensors map-arr-buf map-str-buf filename default-stream))
+  (unless (= rc 0)
+    (error 'mx-load-safetensors "failed to load ~a (rc=~a)" filename rc))
+  ;; Extract actual returned map handle
+  (define actual-map (ptr-ref map-arr-buf _pointer))
+  ;; Iterate the map using the iterator
+  (define result (make-hash))
+  (define iter (mlx_map_string_to_array_iterator_new actual-map))
+  ;; mlx_map_string_to_array_iterator_next writes const char** and mlx_array*
+  (define key-buf (malloc _pointer))  ; const char**
+  (define val-buf (malloc _pointer))  ; mlx_array* (pointer to ctx)
+  (ptr-set! key-buf _pointer #f)
+  (ptr-set! val-buf _pointer (mlx_array_new))
+  (let loop ()
+    (define rc2
+      (mlx_map_string_to_array_iterator_next key-buf val-buf iter))
+    (when (= rc2 0)  ; 0 = success, nonzero = end/error
+      (define key-str-ptr (ptr-ref key-buf _pointer))
+      (when key-str-ptr
+        (define key-str (cast key-str-ptr _pointer _string))
+        (define val-arr (ptr-ref val-buf _pointer))
+        (hash-set! result key-str (register-array! val-arr))
+        ;; Reset for next iteration
+        (ptr-set! val-buf _pointer (mlx_array_new))
+        (loop))))
+  (mlx_map_string_to_array_iterator_free iter)
+  (mlx_map_string_to_array_free actual-map)
+  (mlx_map_string_to_string_free (ptr-ref map-str-buf _pointer))
+  result)
+
+;; ============================================================
+;; Memory info
+;; ============================================================
+
+(define (mx-memory-info)
+  (printf "Active: ~a MB  Peak: ~a MB\n"
+          (exact->inexact (/ (mlx_get_active_memory) 1024 1024))
+          (exact->inexact (/ (mlx_get_peak_memory) 1024 1024))))
