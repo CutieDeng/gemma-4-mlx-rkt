@@ -28,7 +28,7 @@
          gemma4-config-num-hidden-layers
          ;; KV cache accessors
          kv-cache-keys kv-cache-values kv-cache-offset
-         set-kv-cache-keys! set-kv-cache-values!)
+         set-kv-cache-keys! set-kv-cache-values! set-kv-cache-offset!)
 
 ;; ============================================================
 ;; Config (identical to gemma4.rkt)
@@ -174,7 +174,8 @@
 ;; ============================================================
 ;; sigmoid(1.702 * x) * x — 3 ops instead of 5
 
-(define gelu-scale (mx-from-float 1.702))
+;; OPT 13: bf16 scalar to keep activations in bf16 (avoid fp32 promotion in mx*)
+(define gelu-scale (mx-astype (mx-from-float 1.702) 'bfloat16))
 
 (define (mx-gelu-fast x)
   (mx* (mx-sigmoid (mx* gelu-scale x)) x))
@@ -433,7 +434,8 @@
     (for/list ([i (in-range seq-len)])
       (for/list ([j (in-range total-len)])
         (if (<= j (+ i cache-offset)) 0.0 -1e9))))
-  (mx-array (apply append data) (list 1 1 seq-len total-len)))
+  ;; OPT 13: bf16 mask matches bf16 K/V (SDPA requires mask promotes to output dtype)
+  (mx-astype (mx-array (apply append data) (list 1 1 seq-len total-len)) 'bfloat16))
 
 (define (create-sliding-window-mask seq-len cache-offset window-size)
   (define total-len (+ seq-len cache-offset))
@@ -443,7 +445,7 @@
         (define pos-i (+ i cache-offset))
         (if (and (<= j pos-i) (> j (- pos-i window-size)))
             0.0 -1e9))))
-  (mx-array (apply append data) (list 1 1 seq-len total-len)))
+  (mx-astype (mx-array (apply append data) (list 1 1 seq-len total-len)) 'bfloat16))
 
 ;; ============================================================
 ;; Full model forward
@@ -459,21 +461,30 @@
   (define embed-w (get-weight weights (string-append embed-prefix ".weight")))
   (define embed-dtype (mx-dtype embed-w))
 
+  ;; OPT 12: Gather-then-dequantize.
+  ;; The old path dequantized the full ~262k × hidden table (~2.7 GB) on every
+  ;; call, then took seq_len rows. Instead, gather rows from the packed
+  ;; (weights, scales, biases) first and dequantize only those — turns a
+  ;; vocab-sized op into a seq_len-sized op.
   (define h
     (cond
       [(eq? embed-dtype 'uint32)
        (define embed-s (get-weight weights (string-append embed-prefix ".scales")))
        (define embed-b (get-weight weights (string-append embed-prefix ".biases")))
-       (define deq (mx-dequantize embed-w embed-s embed-b
+       (define rows-w (mx-take embed-w token-arr 0))
+       (define rows-s (mx-take embed-s token-arr 0))
+       (define rows-b (mx-take embed-b token-arr 0))
+       (define deq (mx-dequantize rows-w rows-s rows-b
                                   #:group-size (gemma4-config-group-size cfg)
                                   #:bits (gemma4-config-bits cfg)))
-       (define rows (mx-take deq token-arr 0))
-       (mx-reshape rows (list B seq-len (gemma4-config-hidden-size cfg)))]
+       (mx-reshape deq (list B seq-len (gemma4-config-hidden-size cfg)))]
       [else
        (define rows (mx-take embed-w token-arr 0))
        (mx-reshape rows (list B seq-len (gemma4-config-hidden-size cfg)))]))
 
-  (define h-scaled (mx* h (mx-from-float (gemma4-config-embed-scale cfg))))
+  ;; OPT 13: bf16 scalar — without astype, fp32 scale would promote h to fp32
+  ;; for the entire forward pass (and the KV cache).
+  (define h-scaled (mx* h (mx-astype (mx-from-float (gemma4-config-embed-scale cfg)) 'bfloat16)))
 
   (define is-decode (= seq-len 1))
 
@@ -544,8 +555,8 @@
 
   (define softcap (gemma4-config-final-logit-softcapping cfg))
   (if softcap
-      (mx* (mx-tanh (mx/ logits (mx-from-float softcap)))
-           (mx-from-float softcap))
+      (let ([sc (mx-astype (mx-from-float softcap) 'bfloat16)])
+        (mx* (mx-tanh (mx/ logits sc)) sc))
       logits))
 
 ;; ============================================================
@@ -729,9 +740,10 @@
   (define hidden-size (gemma4-config-hidden-size cfg))
   (define vocab-size (gemma4-config-vocab-size cfg))
   (define eps (gemma4-config-rms-norm-eps cfg))
-  (define embed-scale-arr (mx-from-float (gemma4-config-embed-scale cfg)))
+  ;; OPT 13: bf16 scalars — keeps activations in bf16 throughout
+  (define embed-scale-arr (mx-astype (mx-from-float (gemma4-config-embed-scale cfg)) 'bfloat16))
   (define softcap (gemma4-config-final-logit-softcapping cfg))
-  (define softcap-arr (and softcap (mx-from-float softcap)))
+  (define softcap-arr (and softcap (mx-astype (mx-from-float softcap) 'bfloat16)))
   (define lks *layer-keys*)
 
   ;; Pre-resolve embedding
@@ -743,23 +755,33 @@
                        (get-weight weights (string-append embed-prefix ".scales"))))
   (define embed-b (and embed-is-quantized
                        (get-weight weights (string-append embed-prefix ".biases"))))
-  ;; Pre-dequantize embedding table (captured as constant by compiled graph)
-  (define embed-table
-    (if embed-is-quantized
-        (mx-dequantize embed-w embed-s embed-b
-                       #:group-size (gemma4-config-group-size cfg)
-                       #:bits (gemma4-config-bits cfg))
-        embed-w))
+  ;; OPT 16: Gather-then-dequantize for compiled decode embedding.
+  ;; Previously pre-dequantized the full 262k×5376 table (~2.7 GB bf16) and
+  ;; captured it as a compiled-graph constant. Now gather 1 row from quantized
+  ;; (w, s, b) per token — saves ~2.7 GB since quantized weights are already
+  ;; held in the weights hash and the LM head uses them directly.
+  (define group-size (gemma4-config-group-size cfg))
+  (define quant-bits (gemma4-config-bits cfg))
 
   ;; The closure callback — runs during trace, recorded by mx.compile
   (define (decode-callback output-ptr input-vec)
     (define token-id-arr (mx-vector-array-get input-vec 0))
     (define offset-arr (mx-vector-array-get input-vec 1))
 
-    ;; Embedding
-    (define h (mx* (mx-reshape (mx-take embed-table token-id-arr 0)
-                               (list 1 1 hidden-size))
-                   embed-scale-arr))
+    ;; Embedding — gather 1 row from quantized table, dequantize
+    (define h
+      (if embed-is-quantized
+          (let ([row-w (mx-take embed-w token-id-arr 0)]
+                [row-s (mx-take embed-s token-id-arr 0)]
+                [row-b (mx-take embed-b token-id-arr 0)])
+            (mx* (mx-reshape (mx-dequantize row-w row-s row-b
+                                            #:group-size group-size
+                                            #:bits quant-bits)
+                             (list 1 1 hidden-size))
+                 embed-scale-arr))
+          (mx* (mx-reshape (mx-take embed-w token-id-arr 0)
+                           (list 1 1 hidden-size))
+               embed-scale-arr)))
 
     ;; All layers
     (define-values (final-h all-kvs)
@@ -829,11 +851,14 @@
                  #:when (string=? (vector-ref (gemma4-config-layer-types cfg) i) "sliding_attention"))
         i)))
 
-  ;; Periodic GC to free old KV cache arrays via will executor
-  ;; OPT 10: Reduced GC frequency — every 20 tokens instead of 5
+  ;; Periodic full GC to free old KV cache arrays + compiled intermediates.
+  ;; Each decode step produces ~120 new MLX arrays (60 layers × K+V) that
+  ;; replace the previous references. Without full GC these accumulate
+  ;; (~300 MB/step) because minor GC doesn't reach promoted objects.
+  ;; Full GC costs ~5 ms; at every-20 that's ~0.5% of decode time.
   (set! compiled-gc-counter (add1 compiled-gc-counter))
   (when (= (modulo compiled-gc-counter 20) 0)
-    (collect-garbage 'minor))
+    (collect-garbage))
 
   (define num-layers (gemma4-config-num-hidden-layers cfg))
 

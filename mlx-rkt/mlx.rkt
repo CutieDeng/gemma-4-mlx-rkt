@@ -471,6 +471,12 @@
           (exact->inexact (/ (mlx_get_active_memory) 1024 1024))
           (exact->inexact (/ (mlx_get_peak_memory) 1024 1024))))
 
+(define (mx-active-memory-mb)
+  (exact->inexact (/ (mlx_get_active_memory) 1024 1024)))
+
+(define (mx-peak-memory-mb)
+  (exact->inexact (/ (mlx_get_peak_memory) 1024 1024)))
+
 (define (mx-clear-cache!)
   (mlx_clear_cache)
   (void))
