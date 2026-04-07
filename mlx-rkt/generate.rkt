@@ -4,6 +4,7 @@
 
 (require racket/string
          racket/format
+         racket/list
          "mlx.rkt"
          "mlx-c-ffi.rkt"
          "gemma4.rkt"
@@ -48,26 +49,34 @@
 ;; Decode
 (printf "\nGenerating:\n")
 (flush-output)
-(define max-tokens 100)
+(define max-tokens 200)
 (define eos-id (tokenizer-eos-id tok))
+(define turn-end-id 106)    ; <turn|>
+(define role-start-id 236820)  ; '<' — first token of <|role>
+
+(define (stop-token? tok-id prev-id)
+  (or (= tok-id eos-id)
+      (= tok-id turn-end-id)
+      (and (= tok-id role-start-id) (= prev-id 107))))
+
 (define generated
   (let loop ([tokens (list first-token)]
+             [prev 0]
              [i 1])
-    (define tok-text (detokenize tok (list (car tokens))))
-    (display tok-text)
-    (flush-output)
+    (define cur (car tokens))
     (cond
-      [(= (car tokens) eos-id)
-       (printf "\n[EOS after ~a tokens]\n" i)
+      [(stop-token? cur prev)
+       (printf "\n[stop after ~a tokens]\n" i)
        (reverse tokens)]
       [(>= i max-tokens)
        (printf "\n[max tokens reached]\n")
        (reverse tokens)]
       [else
-       (define t-start (current-inexact-milliseconds))
-       (define next-tok (gemma4-generate-step weights cfg (list (car tokens)) kv-caches))
-       (define t-end (current-inexact-milliseconds))
-       (loop (cons next-tok tokens) (add1 i))])))
+       (define tok-text (detokenize tok (list cur)))
+       (display tok-text)
+       (flush-output)
+       (define next-tok (gemma4-generate-step weights cfg (list cur) kv-caches))
+       (loop (cons next-tok tokens) cur (add1 i))])))
 
 (define t-final (current-inexact-milliseconds))
 (define gen-count (length generated))

@@ -86,7 +86,7 @@
    (sqrt hidden-size)
    (hash-ref qc 'group_size)
    (hash-ref qc 'bits)
-   (hash-ref qc 'mode "default")))
+   (hash-ref qc 'mode "affine")))
 
 ;; ============================================================
 ;; Weight access helpers
@@ -113,15 +113,9 @@
                        #:bits (gemma4-config-bits cfg)
                        #:mode (gemma4-config-quant-mode cfg)))
 
-;; Standard RMSNorm: mx.fast.rms_norm(x, 1 + weight, eps)
-;; This matches nn.RMSNorm which stores weight and adds 1 at runtime.
+;; RMSNorm: mx.fast.rms_norm(x, weight, eps)
+;; Gemma4 uses weight directly (no +1 offset).
 (define (rms-norm-standard weights prefix x eps)
-  (define w (get-weight weights (string-append prefix ".weight")))
-  (define w+1 (mx+ (mx-from-float 1.0) w))
-  (mx-rms-norm x w+1 eps))
-
-;; RMSNorm with weight used directly (no +1 offset) — for RMSNormZeroShift
-(define (rms-norm-zero-shift weights prefix x eps)
   (define w (get-weight weights (string-append prefix ".weight")))
   (mx-rms-norm x w eps))
 
@@ -238,7 +232,7 @@
                          (gemma4-config-rope-theta-sliding cfg)
                          (gemma4-config-rope-theta-full cfg)))
   (define partial-factor (if is-sliding 1.0 (gemma4-config-partial-rotary-factor cfg)))
-  (define rope-dims (exact-floor (* head-dim partial-factor)))
+  (define rope-dims (inexact->exact (floor (* head-dim partial-factor))))
 
   (define use-k-eq-v (and (gemma4-config-k-eq-v cfg) (not is-sliding)))
 
@@ -298,7 +292,7 @@
 
   (define attn-out (mx-sdpa q-roped cached-k cached-v 1.0
                             #:mask attn-mask
-                            #:mask-mode (if mask "fused" "none")))
+                            #:mask-mode (if mask "array" "")))
 
   ;; Reshape back: [B, heads, L, head_dim] -> [B, L, heads*head_dim]
   (define attn-transposed (mx-transpose attn-out '(0 2 1 3)))
@@ -430,12 +424,12 @@
       (define mask (if is-full global-mask sliding-mask))
       (define cache-i (vector-ref kv-caches i))
       (define prefix (format "language_model.model.layers.~a" i))
-      (when (= (modulo i 10) 0)
-        (printf "  layer ~a/~a...\n" i (gemma4-config-num-hidden-layers cfg))
-        (flush-output))
+      (when (and (= (modulo i 10) 0) (> seq-len 1))
+        (fprintf (current-error-port) "  layer ~a/~a...\n" i (gemma4-config-num-hidden-layers cfg))
+        (flush-output (current-error-port)))
       (decoder-layer-forward weights prefix h mask cache-i cfg i)))
 
-  ;; Final norm (standard RMSNorm with +1)
+  ;; Final norm
   (define normed (rms-norm-standard weights "language_model.model.norm" final-h
                                     (gemma4-config-rms-norm-eps cfg)))
 

@@ -56,6 +56,10 @@
   ([value _int]
    [has-value _stdbool]))
 
+(define-cstruct _mlx-optional-dtype
+  ([value _int]   ; mlx_dtype is an enum (int-sized)
+   [has-value _stdbool]))
+
 (define (make-optional-float v)
   (if v
       (make-mlx-optional-float (exact->inexact v) #t)
@@ -65,6 +69,11 @@
   (if v
       (make-mlx-optional-int v #t)
       (make-mlx-optional-int 0 #f)))
+
+(define (make-optional-dtype v)
+  (if v
+      (make-mlx-optional-dtype v #t)
+      (make-mlx-optional-dtype 0 #f)))
 
 ;; ============================================================
 ;; Metal
@@ -493,10 +502,15 @@
   #:c-id mlx_quantized_matmul)
 
 ;; int mlx_dequantize(mlx_array* res, mlx_array w, mlx_array scales, mlx_array biases,
-;;     mlx_optional_int group_size, mlx_optional_int bits, mlx_stream s)
+;;     mlx_optional_int group_size, mlx_optional_int bits, const char* mode,
+;;     mlx_array global_scale, mlx_optional_dtype dtype, mlx_stream s)
 (define-mlx mlx_dequantize*
   (_fun _pointer _mlx-handle _mlx-handle _mlx-handle
-        _mlx-optional-int _mlx-optional-int _mlx-handle -> _int)
+        _mlx-optional-int _mlx-optional-int
+        _string          ; mode
+        _mlx-handle      ; global_scale (may be null)
+        _mlx-optional-dtype  ; dtype
+        _mlx-handle -> _int)
   #:c-id mlx_dequantize)
 
 ;; ============================================================

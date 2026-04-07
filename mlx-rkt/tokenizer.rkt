@@ -6,6 +6,7 @@
 ;;; impractical to reimplement). Caches the tokenizer process.
 
 (require racket/port
+         racket/path
          racket/string
          racket/system
          json)
@@ -59,27 +60,33 @@ PYTHON
 
 (define (start-tokenizer-process! tok)
   (define script-path
-    (build-path (tokenizer-model-dir tok) ".." "mlx-rkt" "_tokenizer_helper.py"))
+    (build-path (current-directory) "_tokenizer_helper.py"))
   ;; Write helper script
   (call-with-output-file script-path
     (λ (out) (write-string tokenizer-helper-script out))
     #:exists 'replace)
   ;; Start Python with the venv
-  (define python-path
-    (let ([venv-python (build-path (tokenizer-model-dir tok) ".." "venv" "bin" "python")])
-      (if (file-exists? venv-python)
-          (path->string venv-python)
-          "python3")))
+  (define model-str (let ([d (tokenizer-model-dir tok)])
+                      (if (path? d) (path->string d) d)))
+  ;; Look for venv: try parent of CWD, then parent of model-dir
+  (define (find-venv-python)
+    (for/or ([base (list (path->string (build-path (current-directory) ".."))
+                         (path->string (build-path model-str "..")))])
+      (define p (build-path base "venv" "bin" "python"))
+      (and (file-exists? p) (path->string p))))
+  (define python-path (or (find-venv-python) "python3"))
   (define-values (proc stdout stdin stderr)
-    (subprocess #f #f #f
+    (subprocess #f #f (current-error-port)
                 python-path
                 (path->string script-path)
-                (path->string (tokenizer-model-dir tok))))
+                model-str))
   (set-tokenizer-proc! tok proc)
   (set-tokenizer-in! tok stdin)
   (set-tokenizer-out! tok stdout)
   ;; Wait for READY
   (define ready-line (read-line stdout))
+  (when (eof-object? ready-line)
+    (error 'tokenizer "Python helper crashed immediately (check stderr)"))
   (unless (string=? (string-trim ready-line) "READY")
     (error 'tokenizer "Python helper failed to start: ~a" ready-line)))
 
@@ -101,10 +108,11 @@ PYTHON
 
 (define (format-chat-prompt tok messages)
   ;; messages: list of (role . content) pairs
-  ;; Returns (values prompt-text token-ids)
-  (define msg-list
+  ;; Gemma 4 chat format: <bos><|role>ROLE\nCONTENT<turn|>\n...<|role>model\n
+  (define parts
     (for/list ([m (in-list messages)])
-      (hasheq 'role (car m) 'content (cdr m))))
-  (define resp (tok-request! tok (hasheq 'cmd "chat" 'messages msg-list)))
-  (values (hash-ref resp 'text)
-          (hash-ref resp 'ids)))
+      (format "<|role>~a\n~a<turn|>\n" (car m) (cdr m))))
+  (define text (string-append (apply string-append parts) "<|role>model\n"))
+  (define ids (tokenize tok text #:add-special #f))
+  ;; Prepend BOS token
+  (values text (cons (tokenizer-bos-id tok) ids)))

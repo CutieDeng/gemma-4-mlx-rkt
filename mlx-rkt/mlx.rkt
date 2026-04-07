@@ -347,10 +347,12 @@
 ;; Fast ops
 ;; ============================================================
 
+(define null-array #f)  ; NULL pointer for optional mlx_array params
+
 (define (mx-rms-norm x weight eps)
   (define res (make-result-buf))
   (mlx_fast_rms_norm* res x
-                      (or weight (mlx_array_new))
+                      (or weight null-array)
                       (exact->inexact eps)
                       default-stream)
   (read-result res))
@@ -365,7 +367,7 @@
                   (make-optional-float base)
                   (exact->inexact scale)
                   offset
-                  (mlx_array_new)  ; no custom freqs
+                  null-array  ; no custom freqs
                   default-stream)
   (read-result res))
 
@@ -377,8 +379,8 @@
    res queries keys values
    (exact->inexact scale)
    mask-mode
-   (or mask (mlx_array_new))
-   (mlx_array_new)  ; no sinks
+   (or mask null-array)
+   null-array  ; no sinks
    default-stream)
   (read-result res))
 
@@ -405,11 +407,15 @@
 
 (define (mx-dequantize w scales biases
                        #:group-size [gs 64]
-                       #:bits [bits 6])
+                       #:bits [bits 6]
+                       #:mode [mode "affine"])
   (define res (make-result-buf))
   (mlx_dequantize* res w scales biases
                    (make-optional-int gs)
                    (make-optional-int bits)
+                   mode
+                   null-array           ; no global_scale
+                   (make-optional-dtype #f)  ; no dtype override
                    default-stream)
   (read-result res))
 
@@ -425,7 +431,8 @@
   ;; Initialize with empty maps
   (ptr-set! map-arr-buf _pointer (mlx_map_string_to_array_new))
   (ptr-set! map-str-buf _pointer (mlx_map_string_to_string_new))
-  (define rc (mlx_load_safetensors map-arr-buf map-str-buf filename default-stream))
+  ;; Use CPU stream for loading — file Load ops can't eval on GPU in mlx-c 0.6.0
+  (define rc (mlx_load_safetensors map-arr-buf map-str-buf filename cpu-stream))
   (unless (= rc 0)
     (error 'mx-load-safetensors "failed to load ~a (rc=~a)" filename rc))
   ;; Extract actual returned map handle
