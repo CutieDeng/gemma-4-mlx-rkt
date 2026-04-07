@@ -470,3 +470,81 @@
   (printf "Active: ~a MB  Peak: ~a MB\n"
           (exact->inexact (/ (mlx_get_active_memory) 1024 1024))
           (exact->inexact (/ (mlx_get_peak_memory) 1024 1024))))
+
+(define (mx-clear-cache!)
+  (mlx_clear_cache)
+  (void))
+
+(define (mx-reset-peak-memory!)
+  (mlx_reset_peak_memory)
+  (void))
+
+;; ============================================================
+;; Vector array helpers
+;; ============================================================
+
+(define (mx-vector-array-get vec idx)
+  (define buf (make-result-buf))
+  (mlx_vector_array_get buf vec idx)
+  (register-array! (ptr-ref buf _pointer)))
+
+;; ============================================================
+;; RoPE with dynamic (array) offset
+;; ============================================================
+
+(define (mx-rope-dynamic x dims
+                         #:traditional [traditional #f]
+                         #:base [base #f]
+                         #:scale [scale 1.0]
+                         #:offset offset-arr)
+  (define res (make-result-buf))
+  (mlx_fast_rope_dynamic* res x dims traditional
+                           (make-optional-float base)
+                           (exact->inexact scale)
+                           offset-arr
+                           null-array
+                           default-stream)
+  (read-result res))
+
+;; ============================================================
+;; Closure & Compile
+;; ============================================================
+
+(define (mx-compile closure #:shapeless [shapeless #f])
+  (define buf (malloc _pointer))
+  (ptr-set! buf _pointer #f)
+  (mlx_compile* buf closure shapeless)
+  (ptr-ref buf _pointer))
+
+(define (mx-closure-apply closure input-vec)
+  (define buf (malloc _pointer))
+  (ptr-set! buf _pointer #f)
+  (mlx_closure_apply buf closure input-vec)
+  (ptr-ref buf _pointer))
+
+;; ============================================================
+;; Slice update (write `update` into `src` at [start:stop:stride])
+;; ============================================================
+
+(define (mx-slice-update src update starts stops [strides #f])
+  (define n (length starts))
+  (define sp (list->int-ptr starts))
+  (define ep (list->int-ptr stops))
+  (define tp (if strides
+                 (list->int-ptr strides)
+                 (list->int-ptr (make-list n 1))))
+  (define res (make-result-buf))
+  (mlx_slice_update* res src update sp n ep n tp n default-stream)
+  (read-result res))
+
+;; ============================================================
+;; Async eval (non-blocking — submit GPU work, return immediately)
+;; ============================================================
+
+(define (mx-async-eval! . arrs)
+  (define vec (mlx_vector_array_new))
+  (for ([a (in-list arrs)])
+    (mlx_vector_array_append_value vec a))
+  (mlx_async_eval vec)
+  (mlx_vector_array_free vec)
+  (void))

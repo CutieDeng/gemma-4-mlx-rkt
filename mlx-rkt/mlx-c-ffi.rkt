@@ -591,3 +591,72 @@
 ;; int mlx_reset_peak_memory(void)
 (define-mlx mlx_reset_peak_memory
   (_fun -> _int))
+
+;; ============================================================
+;; Closure
+;; ============================================================
+
+;; mlx_closure mlx_closure_new_func(int (*fun)(mlx_vector_array*, const mlx_vector_array))
+(define-mlx mlx_closure_new_func
+  (_fun (_fun _pointer _mlx-handle -> _int)
+        -> _mlx-handle))
+
+;; int mlx_closure_apply(mlx_vector_array* res, mlx_closure cls, const mlx_vector_array input)
+(define-mlx mlx_closure_apply
+  (_fun _pointer _mlx-handle _mlx-handle -> _int))
+
+;; int mlx_closure_free(mlx_closure cls)
+(define-mlx mlx_closure_free
+  (_fun _mlx-handle -> _int))
+
+;; ============================================================
+;; Compile
+;; ============================================================
+
+;; int mlx_compile(mlx_closure* res, const mlx_closure fun, bool shapeless)
+(define-mlx mlx_compile*
+  (_fun _pointer _mlx-handle _stdbool -> _int)
+  #:c-id mlx_compile)
+
+;; ============================================================
+;; RoPE with dynamic (array) offset
+;; ============================================================
+
+;; int mlx_fast_rope_dynamic(mlx_array* res, mlx_array x, int dims, bool traditional,
+;;     mlx_optional_float base, float scale, mlx_array offset, mlx_array freqs, mlx_stream s)
+(define-mlx mlx_fast_rope_dynamic*
+  (_fun _pointer        ; res
+        _mlx-handle     ; x
+        _int            ; dims
+        _stdbool        ; traditional
+        _mlx-optional-float ; base
+        _float          ; scale
+        _mlx-handle     ; offset (mlx_array)
+        _mlx-handle     ; freqs (may be null)
+        _mlx-handle     ; stream
+        -> _int)
+  #:c-id mlx_fast_rope_dynamic)
+
+;; ============================================================
+;; Slice update (in-place write into pre-allocated buffer)
+;; ============================================================
+
+;; int mlx_slice_update(mlx_array* res, mlx_array src, mlx_array update,
+;;     const int* start, size_t start_num,
+;;     const int* stop, size_t stop_num,
+;;     const int* strides, size_t strides_num, mlx_stream s)
+(define-mlx mlx_slice_update*
+  (_fun _pointer _mlx-handle _mlx-handle
+        _pointer _size  ; start
+        _pointer _size  ; stop
+        _pointer _size  ; strides
+        _mlx-handle -> _int)
+  #:c-id mlx_slice_update)
+
+;; ============================================================
+;; Async eval
+;; ============================================================
+
+;; int mlx_async_eval(const mlx_vector_array outputs)
+(define-mlx mlx_async_eval
+  (_fun _mlx-handle -> _int))

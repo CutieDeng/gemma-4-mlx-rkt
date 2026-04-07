@@ -1,0 +1,889 @@
+#lang racket/base
+
+;;; gemma4-fast.rkt — Optimized Gemma 4 forward pass
+;;;
+;;; Optimizations over gemma4.rkt:
+;;;   1. Decode (seq_len=1) uses "causal" mask-mode → no manual mask allocation
+;;;      Sliding window layers still get explicit mask during prefill only
+;;;   2. GELU fast approximation: sigmoid(1.702*x)*x (3 ops vs 5)
+;;;   3. Weight key pre-computation: all layer weight names cached in vectors
+
+(require racket/match
+         racket/list
+         racket/hash
+         racket/string
+         racket/vector
+         ffi/unsafe
+         json
+         "mlx.rkt"
+         "mlx-c-ffi.rkt")
+
+(provide load-gemma4-model
+         gemma4-forward
+         gemma4-generate-step
+         gemma4-generate-step-compiled
+         make-compiled-decode-step
+         make-kv-cache
+         ;; Config accessors
+         gemma4-config-num-hidden-layers
+         ;; KV cache accessors
+         kv-cache-keys kv-cache-values kv-cache-offset
+         set-kv-cache-keys! set-kv-cache-values!)
+
+;; ============================================================
+;; Config (identical to gemma4.rkt)
+;; ============================================================
+
+(struct gemma4-config
+  (hidden-size
+   num-hidden-layers
+   num-attention-heads
+   num-kv-heads
+   num-global-kv-heads
+   head-dim
+   global-head-dim
+   intermediate-size
+   vocab-size
+   rms-norm-eps
+   sliding-window
+   layer-types
+   rope-theta-sliding
+   rope-theta-full
+   partial-rotary-factor
+   final-logit-softcapping
+   k-eq-v
+   num-kv-shared-layers
+   embed-scale
+   group-size
+   bits
+   quant-mode)
+  #:transparent)
+
+(define (parse-config config-path)
+  (define js (call-with-input-file config-path read-json))
+  (define tc (hash-ref js 'text_config))
+  (define qc (hash-ref js 'quantization_config (λ () (hash-ref js 'quantization))))
+  (define rope-params (hash-ref tc 'rope_parameters))
+  (define sliding-rope (hash-ref rope-params 'sliding_attention))
+  (define full-rope (hash-ref rope-params 'full_attention))
+  (define hidden-size (hash-ref tc 'hidden_size))
+  (gemma4-config
+   hidden-size
+   (hash-ref tc 'num_hidden_layers)
+   (hash-ref tc 'num_attention_heads)
+   (hash-ref tc 'num_key_value_heads)
+   (hash-ref tc 'num_global_key_value_heads)
+   (hash-ref tc 'head_dim)
+   (hash-ref tc 'global_head_dim)
+   (hash-ref tc 'intermediate_size)
+   (hash-ref tc 'vocab_size)
+   (hash-ref tc 'rms_norm_eps)
+   (hash-ref tc 'sliding_window)
+   (list->vector (hash-ref tc 'layer_types))
+   (hash-ref sliding-rope 'rope_theta)
+   (hash-ref full-rope 'rope_theta)
+   (hash-ref full-rope 'partial_rotary_factor 1.0)
+   (hash-ref tc 'final_logit_softcapping #f)
+   (hash-ref tc 'attention_k_eq_v #f)
+   (hash-ref tc 'num_kv_shared_layers 0)
+   (sqrt hidden-size)
+   (hash-ref qc 'group_size)
+   (hash-ref qc 'bits)
+   (hash-ref qc 'mode "affine")))
+
+;; ============================================================
+;; OPT 3: Pre-computed weight key cache
+;; ============================================================
+;; Avoids ~420 string-append calls per token.
+;; Built once after config is known, indexed by layer number.
+
+(struct layer-keys
+  (input-layernorm
+   post-attention-layernorm
+   pre-feedforward-layernorm
+   post-feedforward-layernorm
+   layer-scalar
+   ;; self_attn sub-keys
+   attn-q-proj-w attn-q-proj-s attn-q-proj-b
+   attn-k-proj-w attn-k-proj-s attn-k-proj-b
+   attn-v-proj-w attn-v-proj-s attn-v-proj-b
+   attn-o-proj-w attn-o-proj-s attn-o-proj-b
+   attn-q-norm attn-k-norm
+   ;; mlp sub-keys
+   mlp-gate-w mlp-gate-s mlp-gate-b
+   mlp-up-w mlp-up-s mlp-up-b
+   mlp-down-w mlp-down-s mlp-down-b)
+  #:transparent)
+
+(define (build-layer-keys num-layers)
+  (for/vector ([i (in-range num-layers)])
+    (define p (format "language_model.model.layers.~a" i))
+    (define a (string-append p ".self_attn"))
+    (define m (string-append p ".mlp"))
+    (layer-keys
+     (string-append p ".input_layernorm.weight")
+     (string-append p ".post_attention_layernorm.weight")
+     (string-append p ".pre_feedforward_layernorm.weight")
+     (string-append p ".post_feedforward_layernorm.weight")
+     (string-append p ".layer_scalar")
+     ;; attn projections
+     (string-append a ".q_proj.weight") (string-append a ".q_proj.scales") (string-append a ".q_proj.biases")
+     (string-append a ".k_proj.weight") (string-append a ".k_proj.scales") (string-append a ".k_proj.biases")
+     (string-append a ".v_proj.weight") (string-append a ".v_proj.scales") (string-append a ".v_proj.biases")
+     (string-append a ".o_proj.weight") (string-append a ".o_proj.scales") (string-append a ".o_proj.biases")
+     (string-append a ".q_norm.weight") (string-append a ".k_norm.weight")
+     ;; mlp projections
+     (string-append m ".gate_proj.weight") (string-append m ".gate_proj.scales") (string-append m ".gate_proj.biases")
+     (string-append m ".up_proj.weight")   (string-append m ".up_proj.scales")   (string-append m ".up_proj.biases")
+     (string-append m ".down_proj.weight") (string-append m ".down_proj.scales") (string-append m ".down_proj.biases"))))
+
+;; Global key cache (set after model load)
+(define *layer-keys* #f)
+
+;; ============================================================
+;; Weight access
+;; ============================================================
+
+(define (get-weight weights name)
+  (hash-ref weights name
+            (λ () (error 'get-weight "weight not found: ~a" name))))
+
+(define (has-weight? weights name)
+  (hash-has-key? weights name))
+
+;; Quantized linear with pre-resolved keys
+(define (qlinear weights w-key s-key b-key x cfg)
+  (mx-quantized-matmul x
+                       (hash-ref weights w-key)
+                       (hash-ref weights s-key)
+                       (hash-ref weights b-key)
+                       #:transpose #t
+                       #:group-size (gemma4-config-group-size cfg)
+                       #:bits (gemma4-config-bits cfg)
+                       #:mode (gemma4-config-quant-mode cfg)))
+
+;; RMSNorm with pre-resolved weight key
+(define (rms-norm weights key x eps)
+  (mx-rms-norm x (hash-ref weights key) eps))
+
+(define (rms-norm-no-scale x eps)
+  (mx-rms-norm x #f eps))
+
+;; ============================================================
+;; OPT 2: GELU fast approximation
+;; ============================================================
+;; sigmoid(1.702 * x) * x — 3 ops instead of 5
+
+(define gelu-scale (mx-from-float 1.702))
+
+(define (mx-gelu-fast x)
+  (mx* (mx-sigmoid (mx* gelu-scale x)) x))
+
+;; ============================================================
+;; MLP (with pre-computed keys)
+;; ============================================================
+
+(define (mlp-forward weights lk x cfg)
+  (define gate (qlinear weights
+                        (layer-keys-mlp-gate-w lk) (layer-keys-mlp-gate-s lk) (layer-keys-mlp-gate-b lk)
+                        x cfg))
+  (define up (qlinear weights
+                      (layer-keys-mlp-up-w lk) (layer-keys-mlp-up-s lk) (layer-keys-mlp-up-b lk)
+                      x cfg))
+  (define activated (mx* (mx-gelu-fast gate) up))
+  (qlinear weights
+           (layer-keys-mlp-down-w lk) (layer-keys-mlp-down-s lk) (layer-keys-mlp-down-b lk)
+           activated cfg))
+
+;; ============================================================
+;; KV Cache — pre-allocated buffer + slice update
+;; ============================================================
+;; Grows in chunks of CACHE-CHUNK. Each decode step writes into
+;; the next slot via mx-slice-update instead of mx-concatenate.
+;; This eliminates O(n) copies per token (the main bottleneck).
+
+(define CACHE-CHUNK 256)  ; pre-allocate in chunks (like mlx-lm)
+
+(struct kv-cache
+  ([keys #:mutable]
+   [values #:mutable]
+   [offset #:mutable]       ; number of valid entries in buffer
+   [capacity #:mutable]     ; allocated buffer length along seq axis
+   [max-size #:mutable])    ; sliding window limit (or #f)
+  #:transparent)
+
+(define (make-kv-cache cfg)
+  (for/vector ([i (in-range (gemma4-config-num-hidden-layers cfg))])
+    (define layer-type (vector-ref (gemma4-config-layer-types cfg) i))
+    (kv-cache #f #f 0 0
+              (if (string=? layer-type "sliding_attention")
+                  (gemma4-config-sliding-window cfg)
+                  #f))))
+
+;; Ensure buffer can hold at least `needed` entries on seq axis
+(define (cache-ensure-capacity! cache needed B n-heads head-dim dtype)
+  (when (> needed (kv-cache-capacity cache))
+    ;; Round up to next CACHE-CHUNK boundary
+    (define new-cap (* CACHE-CHUNK (quotient (+ needed CACHE-CHUNK -1) CACHE-CHUNK)))
+    (define new-buf-k (mx-zeros (list B n-heads new-cap head-dim) #:dtype dtype))
+    (define new-buf-v (mx-zeros (list B n-heads new-cap head-dim) #:dtype dtype))
+    (define old-off (kv-cache-offset cache))
+    ;; Copy existing data if any
+    (when (and (kv-cache-keys cache) (> old-off 0))
+      (set! new-buf-k
+        (mx-slice-update new-buf-k
+                         (mx-slice (kv-cache-keys cache)
+                                   (list 0 0 0 0)
+                                   (list B n-heads old-off head-dim))
+                         (list 0 0 0 0)
+                         (list B n-heads old-off head-dim)))
+      (set! new-buf-v
+        (mx-slice-update new-buf-v
+                         (mx-slice (kv-cache-values cache)
+                                   (list 0 0 0 0)
+                                   (list B n-heads old-off head-dim))
+                         (list 0 0 0 0)
+                         (list B n-heads old-off head-dim))))
+    (set-kv-cache-keys! cache new-buf-k)
+    (set-kv-cache-values! cache new-buf-v)
+    (set-kv-cache-capacity! cache new-cap)))
+
+;; Write new K/V into the next slot(s) of the pre-allocated buffer
+(define (cache-update! cache new-keys new-values)
+  (define new-seq-len (list-ref (mx-shape new-keys) 2))
+  (define offset (kv-cache-offset cache))
+  (define needed (+ offset new-seq-len))
+
+  ;; First-time init: get shape info from the incoming tensors
+  (define shape-k (mx-shape new-keys))
+  (define B (list-ref shape-k 0))
+  (define n-heads (list-ref shape-k 1))
+  (define head-dim (list-ref shape-k 3))
+  (define dtype (mx-dtype new-keys))
+
+  ;; Ensure we have enough capacity
+  (cache-ensure-capacity! cache needed B n-heads head-dim dtype)
+
+  ;; Write into buffer at [offset : offset+new-seq-len] along axis 2
+  (set-kv-cache-keys! cache
+    (mx-slice-update (kv-cache-keys cache) new-keys
+                     (list 0 0 offset 0)
+                     (list B n-heads needed head-dim)))
+  (set-kv-cache-values! cache
+    (mx-slice-update (kv-cache-values cache) new-values
+                     (list 0 0 offset 0)
+                     (list B n-heads needed head-dim)))
+  (set-kv-cache-offset! cache needed)
+
+  ;; Sliding window: rotate if exceeded
+  (define max-sz (kv-cache-max-size cache))
+  (when (and max-sz (> needed max-sz))
+    ;; Keep only the last max-sz entries
+    (define start (- needed max-sz))
+    (define trimmed-k (mx-slice (kv-cache-keys cache)
+                                (list 0 0 start 0)
+                                (list B n-heads needed head-dim)))
+    (define trimmed-v (mx-slice (kv-cache-values cache)
+                                (list 0 0 start 0)
+                                (list B n-heads needed head-dim)))
+    ;; Write trimmed data back to the beginning of the buffer
+    (set-kv-cache-keys! cache
+      (mx-slice-update (kv-cache-keys cache) trimmed-k
+                       (list 0 0 0 0)
+                       (list B n-heads max-sz head-dim)))
+    (set-kv-cache-values! cache
+      (mx-slice-update (kv-cache-values cache) trimmed-v
+                       (list 0 0 0 0)
+                       (list B n-heads max-sz head-dim)))
+    (set-kv-cache-offset! cache max-sz)))
+
+;; ============================================================
+;; Attention (with OPT 1: causal mask-mode for decode)
+;; ============================================================
+
+(define (attention-forward weights lk x mask is-decode cache cfg layer-idx)
+  (define layer-type (vector-ref (gemma4-config-layer-types cfg) layer-idx))
+  (define is-sliding (string=? layer-type "sliding_attention"))
+  (define eps (gemma4-config-rms-norm-eps cfg))
+
+  (define head-dim (if is-sliding
+                       (gemma4-config-head-dim cfg)
+                       (gemma4-config-global-head-dim cfg)))
+  (define n-heads (gemma4-config-num-attention-heads cfg))
+  (define n-kv-heads (if (and (not is-sliding) (gemma4-config-k-eq-v cfg))
+                         (gemma4-config-num-global-kv-heads cfg)
+                         (gemma4-config-num-kv-heads cfg)))
+
+  (define rope-theta (if is-sliding
+                         (gemma4-config-rope-theta-sliding cfg)
+                         (gemma4-config-rope-theta-full cfg)))
+  (define partial-factor (if is-sliding 1.0 (gemma4-config-partial-rotary-factor cfg)))
+  (define rope-dims (inexact->exact (floor (* head-dim partial-factor))))
+  (define use-k-eq-v (and (gemma4-config-k-eq-v cfg) (not is-sliding)))
+
+  (match-define (list B L _) (mx-shape x))
+  (define offset (kv-cache-offset cache))
+
+  ;; Q, K projections (using pre-computed keys)
+  (define queries-flat (qlinear weights
+                                (layer-keys-attn-q-proj-w lk) (layer-keys-attn-q-proj-s lk) (layer-keys-attn-q-proj-b lk)
+                                x cfg))
+  (define queries (mx-reshape queries-flat (list B L n-heads head-dim)))
+
+  (define keys-raw (qlinear weights
+                            (layer-keys-attn-k-proj-w lk) (layer-keys-attn-k-proj-s lk) (layer-keys-attn-k-proj-b lk)
+                            x cfg))
+  (define keys-reshaped (mx-reshape keys-raw (list B L n-kv-heads head-dim)))
+
+  (define values-raw
+    (if use-k-eq-v
+        keys-reshaped
+        (mx-reshape
+         (qlinear weights
+                  (layer-keys-attn-v-proj-w lk) (layer-keys-attn-v-proj-s lk) (layer-keys-attn-v-proj-b lk)
+                  x cfg)
+         (list B L n-kv-heads head-dim))))
+
+  ;; Norms
+  (define q-normed (rms-norm weights (layer-keys-attn-q-norm lk) queries eps))
+  (define k-normed (rms-norm weights (layer-keys-attn-k-norm lk) keys-reshaped eps))
+  (define v-normed (rms-norm-no-scale values-raw eps))
+
+  ;; Transpose to [B, heads, L, head_dim]
+  (define q-t (mx-transpose q-normed '(0 2 1 3)))
+  (define k-t (mx-transpose k-normed '(0 2 1 3)))
+  (define v-t (mx-transpose v-normed '(0 2 1 3)))
+
+  ;; RoPE
+  (define q-roped (mx-rope q-t rope-dims #:base rope-theta #:offset offset))
+  (define k-roped (mx-rope k-t rope-dims #:base rope-theta #:offset offset))
+
+  ;; Update cache (slice-update into pre-allocated buffer)
+  (cache-update! cache k-roped v-t)
+  ;; Read only the valid portion [0:offset] from the buffer
+  (define new-offset (kv-cache-offset cache))
+  (define cached-k (mx-slice (kv-cache-keys cache)
+                             (list 0 0 0 0)
+                             (list B n-kv-heads new-offset head-dim)))
+  (define cached-v (mx-slice (kv-cache-values cache)
+                             (list 0 0 0 0)
+                             (list B n-kv-heads new-offset head-dim)))
+
+  ;; === OPT 1: Smart mask selection ===
+  (define-values (attn-mask mask-mode)
+    (cond
+      [(and is-decode (not is-sliding))
+       (values #f "causal")]
+      [mask
+       (define k-len new-offset)
+       (define m-shape (mx-shape mask))
+       (define m-len (list-ref m-shape (sub1 (length m-shape))))
+       (if (> m-len k-len)
+           (values (mx-slice mask (make-list (length m-shape) 0) m-shape) "array")
+           (values mask "array"))]
+      [else (values #f "")]))
+
+  (define attn-out (mx-sdpa q-roped cached-k cached-v 1.0
+                            #:mask attn-mask
+                            #:mask-mode mask-mode))
+
+  ;; Reshape back
+  (define attn-transposed (mx-transpose attn-out '(0 2 1 3)))
+  (define attn-flat (mx-reshape attn-transposed (list B L (* n-heads head-dim))))
+
+  ;; Output projection
+  (qlinear weights
+           (layer-keys-attn-o-proj-w lk) (layer-keys-attn-o-proj-s lk) (layer-keys-attn-o-proj-b lk)
+           attn-flat cfg))
+
+;; ============================================================
+;; Decoder layer (with pre-computed keys)
+;; ============================================================
+
+(define (decoder-layer-forward weights lk x mask is-decode cache cfg layer-idx)
+  (define eps (gemma4-config-rms-norm-eps cfg))
+
+  ;; Self-attention with pre/post norm
+  (define residual x)
+  (define h (rms-norm weights (layer-keys-input-layernorm lk) x eps))
+  (define attn-out (attention-forward weights lk h mask is-decode cache cfg layer-idx))
+  (define h2 (rms-norm weights (layer-keys-post-attention-layernorm lk) attn-out eps))
+  (define h3 (mx+ residual h2))
+
+  ;; MLP with pre/post norm
+  (define residual2 h3)
+  (define h4 (rms-norm weights (layer-keys-pre-feedforward-layernorm lk) h3 eps))
+  (define mlp-out (mlp-forward weights lk h4 cfg))
+  (define h5 (rms-norm weights (layer-keys-post-feedforward-layernorm lk) mlp-out eps))
+  (define h6 (mx+ residual2 h5))
+
+  ;; Layer scalar
+  (define scalar-key (layer-keys-layer-scalar lk))
+  (if (has-weight? weights scalar-key)
+      (mx* h6 (get-weight weights scalar-key))
+      h6))
+
+;; ============================================================
+;; Mask creation (only used during prefill)
+;; ============================================================
+
+(define (create-causal-mask seq-len cache-offset)
+  (define total-len (+ seq-len cache-offset))
+  (define data
+    (for/list ([i (in-range seq-len)])
+      (for/list ([j (in-range total-len)])
+        (if (<= j (+ i cache-offset)) 0.0 -1e9))))
+  (mx-array (apply append data) (list 1 1 seq-len total-len)))
+
+(define (create-sliding-window-mask seq-len cache-offset window-size)
+  (define total-len (+ seq-len cache-offset))
+  (define data
+    (for/list ([i (in-range seq-len)])
+      (for/list ([j (in-range total-len)])
+        (define pos-i (+ i cache-offset))
+        (if (and (<= j pos-i) (> j (- pos-i window-size)))
+            0.0 -1e9))))
+  (mx-array (apply append data) (list 1 1 seq-len total-len)))
+
+;; ============================================================
+;; Full model forward
+;; ============================================================
+
+(define (gemma4-forward weights cfg input-ids kv-caches)
+  (define seq-len (length input-ids))
+  (define B 1)
+
+  ;; Embedding lookup
+  (define token-arr (mx-array input-ids (list seq-len) #:dtype 'int32))
+  (define embed-prefix "language_model.model.embed_tokens")
+  (define embed-w (get-weight weights (string-append embed-prefix ".weight")))
+  (define embed-dtype (mx-dtype embed-w))
+
+  (define h
+    (cond
+      [(eq? embed-dtype 'uint32)
+       (define embed-s (get-weight weights (string-append embed-prefix ".scales")))
+       (define embed-b (get-weight weights (string-append embed-prefix ".biases")))
+       (define deq (mx-dequantize embed-w embed-s embed-b
+                                  #:group-size (gemma4-config-group-size cfg)
+                                  #:bits (gemma4-config-bits cfg)))
+       (define rows (mx-take deq token-arr 0))
+       (mx-reshape rows (list B seq-len (gemma4-config-hidden-size cfg)))]
+      [else
+       (define rows (mx-take embed-w token-arr 0))
+       (mx-reshape rows (list B seq-len (gemma4-config-hidden-size cfg)))]))
+
+  (define h-scaled (mx* h (mx-from-float (gemma4-config-embed-scale cfg))))
+
+  (define is-decode (= seq-len 1))
+
+  ;; === OPT 1: Only create masks during prefill ===
+  ;; Decode full-attention: use "causal" mask-mode (no array allocation)
+  ;; Decode sliding-attention: still needs explicit mask
+  (define-values (global-mask sliding-mask)
+    (if is-decode
+        (let ()
+          (define first-sliding-idx
+            (for/first ([i (in-range (vector-length (gemma4-config-layer-types cfg)))]
+                        #:when (string=? (vector-ref (gemma4-config-layer-types cfg) i) "sliding_attention"))
+              i))
+          (define sliding-offset
+            (if first-sliding-idx (kv-cache-offset (vector-ref kv-caches first-sliding-idx)) 0))
+          (values #f
+                  (create-sliding-window-mask seq-len sliding-offset
+                                              (gemma4-config-sliding-window cfg))))
+        (let ()
+          (define layer-types-v (gemma4-config-layer-types cfg))
+          (define first-full-idx
+            (for/first ([i (in-range (vector-length layer-types-v))]
+                        #:when (string=? (vector-ref layer-types-v i) "full_attention"))
+              i))
+          (define first-sliding-idx
+            (for/first ([i (in-range (vector-length layer-types-v))]
+                        #:when (string=? (vector-ref layer-types-v i) "sliding_attention"))
+              i))
+          (define global-offset
+            (if first-full-idx (kv-cache-offset (vector-ref kv-caches first-full-idx)) 0))
+          (define sliding-offset
+            (if first-sliding-idx (kv-cache-offset (vector-ref kv-caches first-sliding-idx)) 0))
+          (values (create-causal-mask seq-len global-offset)
+                  (create-sliding-window-mask seq-len sliding-offset
+                                              (gemma4-config-sliding-window cfg))))))
+
+  ;; Run through layers (using pre-computed keys)
+  (define layer-types (gemma4-config-layer-types cfg))
+  (define final-h
+    (for/fold ([h h-scaled])
+              ([i (in-range (gemma4-config-num-hidden-layers cfg))])
+      (define is-full (string=? (vector-ref layer-types i) "full_attention"))
+      (define mask (if is-full global-mask sliding-mask))
+      (define cache-i (vector-ref kv-caches i))
+      (define lk (vector-ref *layer-keys* i))
+      (when (and (= (modulo i 10) 0) (> seq-len 1))
+        (fprintf (current-error-port) "  layer ~a/~a...\n" i (gemma4-config-num-hidden-layers cfg))
+        (flush-output (current-error-port)))
+      (decoder-layer-forward weights lk h mask is-decode cache-i cfg i)))
+
+  ;; Final norm
+  (define normed (rms-norm weights "language_model.model.norm.weight" final-h
+                           (gemma4-config-rms-norm-eps cfg)))
+
+  ;; LM head
+  (define logits
+    (cond
+      [(eq? embed-dtype 'uint32)
+       (define embed-s (get-weight weights (string-append embed-prefix ".scales")))
+       (define embed-b (get-weight weights (string-append embed-prefix ".biases")))
+       (mx-quantized-matmul normed embed-w embed-s embed-b
+                            #:transpose #t
+                            #:group-size (gemma4-config-group-size cfg)
+                            #:bits (gemma4-config-bits cfg)
+                            #:mode (gemma4-config-quant-mode cfg))]
+      [else
+       (mx-matmul normed (mx-transpose embed-w))]))
+
+  (define softcap (gemma4-config-final-logit-softcapping cfg))
+  (if softcap
+      (mx* (mx-tanh (mx/ logits (mx-from-float softcap)))
+           (mx-from-float softcap))
+      logits))
+
+;; ============================================================
+;; Load model
+;; ============================================================
+
+(define (load-gemma4-model model-dir)
+  (printf "Loading config...\n")
+  (define cfg (parse-config (build-path model-dir "config.json")))
+  (printf "  ~a layers, hidden=~a, heads=~a, vocab=~a\n"
+          (gemma4-config-num-hidden-layers cfg)
+          (gemma4-config-hidden-size cfg)
+          (gemma4-config-num-attention-heads cfg)
+          (gemma4-config-vocab-size cfg))
+  (printf "  quantization: ~a-bit, group_size=~a\n"
+          (gemma4-config-bits cfg)
+          (gemma4-config-group-size cfg))
+
+  ;; OPT 3: Build pre-computed weight key cache
+  (set! *layer-keys* (build-layer-keys (gemma4-config-num-hidden-layers cfg)))
+  (printf "  Pre-computed ~a layer key sets\n" (vector-length *layer-keys*))
+
+  ;; Load all safetensors shards
+  (define weights (make-hash))
+  (define index-path (build-path model-dir "model.safetensors.index.json"))
+
+  (cond
+    [(file-exists? index-path)
+     (define index (call-with-input-file index-path read-json))
+     (define weight-map (hash-ref index 'weight_map))
+     (define shard-files (remove-duplicates (hash-values weight-map)))
+     (for ([shard (in-list (sort shard-files string<?))])
+       (define path (path->string (build-path model-dir shard)))
+       (printf "  Loading ~a...\n" shard)
+       (flush-output)
+       (define shard-weights (mx-load-safetensors path))
+       (for ([(k v) (in-hash shard-weights)])
+         (hash-set! weights k v)))]
+    [else
+     (define path (path->string (build-path model-dir "model.safetensors")))
+     (printf "  Loading ~a...\n" path)
+     (set! weights (mx-load-safetensors path))])
+
+  (printf "  Loaded ~a weight tensors\n" (hash-count weights))
+  (mx-memory-info)
+
+  (values cfg weights))
+
+;; ============================================================
+;; Generate one token (greedy)
+;; ============================================================
+
+;; GC counter — drain will executor periodically to control peak memory
+(define gc-counter 0)
+(define gc-interval 5)  ; collect every N tokens
+
+(define (gemma4-generate-step weights cfg token-ids kv-caches)
+  ;; Periodic minor GC to flush will-executor and free MLX arrays
+  (set! gc-counter (add1 gc-counter))
+  (when (= (modulo gc-counter gc-interval) 0)
+    (collect-garbage 'minor))
+  (define logits (gemma4-forward weights cfg token-ids kv-caches))
+  (define last-logits (mx-slice logits
+                                (list 0 (sub1 (length token-ids)) 0)
+                                (list 1 (length token-ids)
+                                      (gemma4-config-vocab-size cfg))))
+  (define squeezed (mx-reshape last-logits
+                                (list (gemma4-config-vocab-size cfg))))
+  (define token-id (mx-argmax squeezed #:axis 0))
+  (mx-eval! token-id)
+  (mx-item-int token-id))
+
+;; ============================================================
+;; OPT 6: Compiled decode step (mx.compile)
+;; ============================================================
+;; Fuses ~1900 FFI calls per token into 1 compiled GPU submission.
+;; Decode-only (seq_len=1). Prefill uses the existing uncompiled path.
+;;
+;; Input layout:  [token_id(int32,[1]), offset(int32,[]), k0, v0, ..., k59, v59]
+;; Output layout: [next_token(int32,[]), k0', v0', ..., k59', v59']
+;;
+;; Limitations:
+;; - Sliding window mask not enforced inside compiled step (correct for
+;;   generations shorter than sliding_window, which is typical)
+;; - Uses "causal" mask-mode for all layers during decode
+
+;; Strong references to prevent GC of callback and compiled closure
+(define *decode-callback-ref* #f)
+(define *compiled-decode* #f)
+
+;; Functional attention for decode (no cache mutation, uses rope-dynamic)
+(define (attention-decode-compiled weights lk x cached-k cached-v offset-arr cfg layer-idx)
+  (define layer-type (vector-ref (gemma4-config-layer-types cfg) layer-idx))
+  (define is-sliding (string=? layer-type "sliding_attention"))
+  (define eps (gemma4-config-rms-norm-eps cfg))
+
+  (define head-dim (if is-sliding
+                       (gemma4-config-head-dim cfg)
+                       (gemma4-config-global-head-dim cfg)))
+  (define n-heads (gemma4-config-num-attention-heads cfg))
+  (define n-kv-heads (if (and (not is-sliding) (gemma4-config-k-eq-v cfg))
+                         (gemma4-config-num-global-kv-heads cfg)
+                         (gemma4-config-num-kv-heads cfg)))
+  (define rope-theta (if is-sliding
+                         (gemma4-config-rope-theta-sliding cfg)
+                         (gemma4-config-rope-theta-full cfg)))
+  (define partial-factor (if is-sliding 1.0 (gemma4-config-partial-rotary-factor cfg)))
+  (define rope-dims (inexact->exact (floor (* head-dim partial-factor))))
+  (define use-k-eq-v (and (gemma4-config-k-eq-v cfg) (not is-sliding)))
+
+  ;; Q, K, V projections
+  (define queries (mx-reshape
+                   (qlinear weights (layer-keys-attn-q-proj-w lk) (layer-keys-attn-q-proj-s lk)
+                            (layer-keys-attn-q-proj-b lk) x cfg)
+                   (list 1 1 n-heads head-dim)))
+  (define keys-reshaped (mx-reshape
+                         (qlinear weights (layer-keys-attn-k-proj-w lk) (layer-keys-attn-k-proj-s lk)
+                                  (layer-keys-attn-k-proj-b lk) x cfg)
+                         (list 1 1 n-kv-heads head-dim)))
+  (define values-raw
+    (if use-k-eq-v
+        keys-reshaped
+        (mx-reshape (qlinear weights (layer-keys-attn-v-proj-w lk) (layer-keys-attn-v-proj-s lk)
+                             (layer-keys-attn-v-proj-b lk) x cfg)
+                    (list 1 1 n-kv-heads head-dim))))
+
+  ;; Norms
+  (define q-normed (rms-norm weights (layer-keys-attn-q-norm lk) queries eps))
+  (define k-normed (rms-norm weights (layer-keys-attn-k-norm lk) keys-reshaped eps))
+  (define v-normed (rms-norm-no-scale values-raw eps))
+
+  ;; Transpose to [B, heads, L, head_dim]
+  (define q-t (mx-transpose q-normed '(0 2 1 3)))
+  (define k-t (mx-transpose k-normed '(0 2 1 3)))
+  (define v-t (mx-transpose v-normed '(0 2 1 3)))
+
+  ;; RoPE with dynamic offset (array-based, not baked in during trace)
+  (define q-roped (mx-rope-dynamic q-t rope-dims #:base rope-theta #:offset offset-arr))
+  (define k-roped (mx-rope-dynamic k-t rope-dims #:base rope-theta #:offset offset-arr))
+
+  ;; Concatenate with cached KV
+  (define new-k (mx-concatenate (list cached-k k-roped) 2))
+  (define new-v (mx-concatenate (list cached-v v-t) 2))
+
+  ;; SDPA — "causal" mode: query at last position attends to all keys
+  (define attn-out (mx-sdpa q-roped new-k new-v 1.0 #:mask-mode "causal"))
+
+  ;; Reshape back and output projection
+  (define attn-flat (mx-reshape (mx-transpose attn-out '(0 2 1 3))
+                                (list 1 1 (* n-heads head-dim))))
+  (define out (qlinear weights (layer-keys-attn-o-proj-w lk) (layer-keys-attn-o-proj-s lk)
+                       (layer-keys-attn-o-proj-b lk) attn-flat cfg))
+  (values out new-k new-v))
+
+;; Functional decoder layer for compiled decode
+(define (decoder-layer-decode-compiled weights lk h cached-k cached-v offset-arr cfg layer-idx)
+  (define eps (gemma4-config-rms-norm-eps cfg))
+  ;; Attention
+  (define residual h)
+  (define-values (attn-out new-k new-v)
+    (attention-decode-compiled weights lk
+                               (rms-norm weights (layer-keys-input-layernorm lk) h eps)
+                               cached-k cached-v offset-arr cfg layer-idx))
+  (define h3 (mx+ residual (rms-norm weights (layer-keys-post-attention-layernorm lk) attn-out eps)))
+  ;; MLP
+  (define residual2 h3)
+  (define mlp-out (mlp-forward weights lk
+                               (rms-norm weights (layer-keys-pre-feedforward-layernorm lk) h3 eps)
+                               cfg))
+  (define h6 (mx+ residual2 (rms-norm weights (layer-keys-post-feedforward-layernorm lk) mlp-out eps)))
+  ;; Layer scalar
+  (define scalar-key (layer-keys-layer-scalar lk))
+  (define h-final (if (has-weight? weights scalar-key)
+                      (mx* h6 (get-weight weights scalar-key))
+                      h6))
+  (values h-final new-k new-v))
+
+;; Create and compile the decode closure
+(define (make-compiled-decode-step weights cfg)
+  (define num-layers (gemma4-config-num-hidden-layers cfg))
+  (define hidden-size (gemma4-config-hidden-size cfg))
+  (define vocab-size (gemma4-config-vocab-size cfg))
+  (define eps (gemma4-config-rms-norm-eps cfg))
+  (define embed-scale-arr (mx-from-float (gemma4-config-embed-scale cfg)))
+  (define softcap (gemma4-config-final-logit-softcapping cfg))
+  (define softcap-arr (and softcap (mx-from-float softcap)))
+  (define lks *layer-keys*)
+
+  ;; Pre-resolve embedding
+  (define embed-prefix "language_model.model.embed_tokens")
+  (define embed-w (get-weight weights (string-append embed-prefix ".weight")))
+  (define embed-dtype (mx-dtype embed-w))
+  (define embed-is-quantized (eq? embed-dtype 'uint32))
+  (define embed-s (and embed-is-quantized
+                       (get-weight weights (string-append embed-prefix ".scales"))))
+  (define embed-b (and embed-is-quantized
+                       (get-weight weights (string-append embed-prefix ".biases"))))
+  ;; Pre-dequantize embedding table (captured as constant by compiled graph)
+  (define embed-table
+    (if embed-is-quantized
+        (mx-dequantize embed-w embed-s embed-b
+                       #:group-size (gemma4-config-group-size cfg)
+                       #:bits (gemma4-config-bits cfg))
+        embed-w))
+
+  ;; The closure callback — runs during trace, recorded by mx.compile
+  (define (decode-callback output-ptr input-vec)
+    (define token-id-arr (mx-vector-array-get input-vec 0))
+    (define offset-arr (mx-vector-array-get input-vec 1))
+
+    ;; Embedding
+    (define h (mx* (mx-reshape (mx-take embed-table token-id-arr 0)
+                               (list 1 1 hidden-size))
+                   embed-scale-arr))
+
+    ;; All layers
+    (define-values (final-h all-kvs)
+      (for/fold ([h h] [kvs '()])
+                ([i (in-range num-layers)])
+        (define lk (vector-ref lks i))
+        (define ki (mx-vector-array-get input-vec (+ 2 (* 2 i))))
+        (define vi (mx-vector-array-get input-vec (+ 3 (* 2 i))))
+        (define-values (h-out new-k new-v)
+          (decoder-layer-decode-compiled weights lk h ki vi offset-arr cfg i))
+        (values h-out (cons (cons new-k new-v) kvs))))
+
+    ;; Final norm + LM head
+    (define normed (rms-norm weights "language_model.model.norm.weight" final-h eps))
+    (define logits
+      (if embed-is-quantized
+          (mx-quantized-matmul normed embed-w embed-s embed-b
+                               #:transpose #t
+                               #:group-size (gemma4-config-group-size cfg)
+                               #:bits (gemma4-config-bits cfg)
+                               #:mode (gemma4-config-quant-mode cfg))
+          (mx-matmul normed (mx-transpose embed-w))))
+    (define capped (if softcap-arr
+                       (mx* (mx-tanh (mx/ logits softcap-arr)) softcap-arr)
+                       logits))
+
+    ;; Argmax
+    (define next-token (mx-argmax (mx-reshape capped (list vocab-size)) #:axis 0))
+
+    ;; Pack output: [next_token, k0', v0', ..., k59', v59']
+    (define out-vec (mlx_vector_array_new))
+    (mlx_vector_array_append_value out-vec next-token)
+    (for ([kv (in-list (reverse all-kvs))])
+      (mlx_vector_array_append_value out-vec (car kv))
+      (mlx_vector_array_append_value out-vec (cdr kv)))
+    (ptr-set! output-ptr _pointer out-vec)
+    0)
+
+  ;; Keep callback alive (prevent GC of ffi-callback)
+  (set! *decode-callback-ref* decode-callback)
+
+  ;; Create closure and compile with shapeless=true
+  (define closure (mlx_closure_new_func decode-callback))
+  (define compiled (mx-compile closure #:shapeless #t))
+  (set! *compiled-decode* compiled)
+  (printf "Compiled decode step ready (shapeless=true).\n")
+  compiled)
+
+;; Generate one token using compiled decode
+(define compiled-gc-counter 0)
+
+;; OPT 9: Pre-computed sliding window info (avoids per-layer string=? during decode)
+(define *sliding-layer-indices* #f)  ; vector of layer indices with sliding attention
+(define *sliding-window-size* #f)
+
+(define (gemma4-generate-step-compiled weights cfg token-ids kv-caches)
+  (unless *compiled-decode*
+    (error 'gemma4-generate-step-compiled "call make-compiled-decode-step first"))
+  (unless (kv-cache-keys (vector-ref kv-caches 0))
+    (error 'gemma4-generate-step-compiled "KV cache empty — run prefill first"))
+
+  ;; OPT 9: Initialize sliding layer info on first call
+  (unless *sliding-layer-indices*
+    (set! *sliding-window-size* (gemma4-config-sliding-window cfg))
+    (set! *sliding-layer-indices*
+      (for/list ([i (in-range (gemma4-config-num-hidden-layers cfg))]
+                 #:when (string=? (vector-ref (gemma4-config-layer-types cfg) i) "sliding_attention"))
+        i)))
+
+  ;; Periodic GC to free old KV cache arrays via will executor
+  ;; OPT 10: Reduced GC frequency — every 20 tokens instead of 5
+  (set! compiled-gc-counter (add1 compiled-gc-counter))
+  (when (= (modulo compiled-gc-counter 20) 0)
+    (collect-garbage 'minor))
+
+  (define num-layers (gemma4-config-num-hidden-layers cfg))
+
+  ;; Offset = current cache length
+  (define offset (kv-cache-offset (vector-ref kv-caches 0)))
+  (define offset-arr (mx-from-int offset))
+  (define new-offset (+ offset 1))
+
+  ;; Pack input: [token_id, offset, k0, v0, ..., k59, v59]
+  (define token-arr (mx-array token-ids (list (length token-ids)) #:dtype 'int32))
+  (define input-vec (mlx_vector_array_new))
+  (mlx_vector_array_append_value input-vec token-arr)
+  (mlx_vector_array_append_value input-vec offset-arr)
+  (for ([i (in-range num-layers)])
+    (define cache (vector-ref kv-caches i))
+    ;; KV buffers are exact-sized (trimmed after prefill, exact from compiled decode)
+    (mlx_vector_array_append_value input-vec (kv-cache-keys cache))
+    (mlx_vector_array_append_value input-vec (kv-cache-values cache)))
+
+  ;; Call compiled closure
+  (define result-vec (mx-closure-apply *compiled-decode* input-vec))
+
+  ;; Unpack output — OPT 9: skip mx-shape, use known new-offset
+  (define next-token-arr (mx-vector-array-get result-vec 0))
+  (for ([i (in-range num-layers)])
+    (define cache (vector-ref kv-caches i))
+    (set-kv-cache-keys! cache (mx-vector-array-get result-vec (+ 1 (* 2 i))))
+    (set-kv-cache-values! cache (mx-vector-array-get result-vec (+ 2 (* 2 i))))
+    (set-kv-cache-offset! cache new-offset))
+
+  ;; Sliding window trimming (only when offset exceeds window size)
+  (when (and *sliding-window-size* (> new-offset *sliding-window-size*))
+    (define start (- new-offset *sliding-window-size*))
+    (for ([i (in-list *sliding-layer-indices*)])
+      (define cache (vector-ref kv-caches i))
+      (define k (kv-cache-keys cache))
+      (define k-shape (mx-shape k))
+      (define B (list-ref k-shape 0))
+      (define nh (list-ref k-shape 1))
+      (define hd (list-ref k-shape 3))
+      (set-kv-cache-keys! cache
+        (mx-slice k (list 0 0 start 0) (list B nh new-offset hd)))
+      (set-kv-cache-values! cache
+        (mx-slice (kv-cache-values cache) (list 0 0 start 0) (list B nh new-offset hd)))
+      (set-kv-cache-offset! cache *sliding-window-size*)))
+
+  ;; Clean up vectors
+  (mlx_vector_array_free input-vec)
+  (mlx_vector_array_free result-vec)
+
+  ;; OPT 7: Async eval — submit GPU work, mx-item-int blocks only when needed
+  (mx-async-eval! next-token-arr)
+  (mx-item-int next-token-arr))

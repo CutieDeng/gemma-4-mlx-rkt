@@ -1,0 +1,87 @@
+mlx-rkt performance optimization TODO
+======================================
+
+Baseline: ~12 tok/s generation, Gemma 4 31B 6-bit, Apple Silicon
+
+--- Easy (low risk, localized changes) ---
+
+[tested] 1. Decode 阶段用 "causal" mask-mode 代替手动构建 mask
+       实现: gemma4-fast.rkt
+       结果: 速度无变化 (~12 tok/s). Peak memory +3GB.
+             SDPA "causal" 模式可能使用不同的内部 code path.
+       结论: 单独不产生收益. 瓶颈不在 mask 分配.
+
+[tested] 2. GELU 快速近似: sigmoid(1.702*x)*x 替代 tanh 五步计算
+       实现: gemma4-fast.rkt
+       结果: 速度无变化. 产生不同的数值 → 模型输出不同文本.
+             Peak memory +5GB (更少中间 op → GC 压力降低 → will executor
+             延迟回收 MLX 数组 → 瞬时 peak 升高).
+       结论: 理论减少 op 但被 FFI dispatch 开销淹没.
+
+[tested] 3. Weight key 预计算缓存
+       实现: gemma4-fast.rkt (layer-keys struct, build-layer-keys)
+       结果: 速度无变化. Active memory -5.8GB (减少 GC 压力, 好).
+             但 Peak memory +3GB (同上: GC 频率降低导致).
+             加入周期性 collect-garbage 'minor 后 peak 减少 5GB.
+       结论: 清理代码有价值, 但不影响推理速度.
+
+*** 诊断结论 ***
+三个优化合计: 12.4 tok/s vs 12.3 tok/s baseline = 无显著差异.
+真正瓶颈: 每 token ~1900 次 FFI 调用 (60层 × ~30 ops/层 + embedding + logits).
+每次 FFI 调用 = Racket→C→Metal 往返 ~44μs.
+这些微优化只能减少 CPU 侧开销, 但 CPU 开销本身不是瓶颈.
+原先假设 FFI 往返是瓶颈, 实测 FFI CPU 开销仅 ~5ms/token (~6%),
+GPU 计算 (~78ms) 才是真正瓶颈.
+
+--- Medium (需要新 FFI 或结构改动) ---
+
+[ ] 4. 预分配 KV cache + slice update 原地写入
+       文件: gemma4.rkt (kv-cache, cache-update!), mlx.rkt, mlx-c-ffi.rkt
+       原理: 当前 cache-update! 每步 mx-concatenate → 复制全部旧数据
+             预分配 buffer 后用 slice_update 写入新 KV, 避免重分配
+       需要: mlx_slice_update FFI binding
+       预期: 可能减少内存分配, 但对速度影响需测试
+       状态: 未实现
+
+[ ] 5. 减少 mx-eval! 同步点
+       文件: gemma4.rkt (gemma4-generate-step)
+       原理: 确保只在 argmax 后 eval 一次, 中间全部惰性
+       预期: 需验证中间是否有隐式 eval
+       状态: 未实现
+
+--- Hard (架构级改动, 唯一能真正提速的方向) ---
+
+[tested] 6. mx.compile 融合 forward pass
+       实现: gemma4-fast.rkt (make-compiled-decode-step, gemma4-generate-step-compiled)
+             mlx-c-ffi.rkt (mlx_closure_new_func, mlx_compile, mlx_closure_apply,
+                            mlx_fast_rope_dynamic)
+             mlx.rkt (mx-compile, mx-closure-apply, mx-vector-array-get, mx-rope-dynamic)
+       设计: decode-only 编译. 输入 [token_id, offset, k0,v0,...,k59,v59] = 122 arrays.
+             输出 [next_token, k0',v0',...,k59',v59'] = 121 arrays.
+             使用 mlx_fast_rope_dynamic (array offset) 避免 RoPE 位置烘焙.
+             shapeless=true 处理 KV cache 增长.
+             滑动窗口裁剪在编译函数外部执行.
+       正确性: 5-token 逐步比对 compiled vs non-compiled = 完全一致 ✓
+       结果: 13.0 tok/s vs 12.2 tok/s baseline = +7% (而非预期 +40-60%)
+             Trace+compile 开销: ~127ms (首次调用, 后续免)
+             Peak memory +5GB (27GB active / 32GB peak)
+       结论: MLX lazy eval 已将 ~1900 ops 批量提交为单次 GPU command buffer.
+             FFI CPU 开销仅 ~5ms/token (6%), GPU 计算 (~78ms) 才是瓶颈.
+             mx.compile 的主要收益是 kernel fusion, 但对 quantized matmul 效果有限.
+             与 mlx-lm 的差距 (13 vs 25 tok/s) 更可能来自:
+               - KV cache 原地写入 (避免 concatenate 复制)
+               - C++ 直接调用 vs FFI 间接调用
+               - 更优化的内存管理
+
+[ ] 7. Speculative decoding
+       原理: 用小模型草稿 + 大模型验证, 一次验证多 token
+       需要: 额外的 draft model, 较大架构改动
+       预期: +30-50%
+       状态: 未实现
+
+[ ] 8. Continuous batching
+       文件: server.rkt, gemma4.rkt
+       原理: 多请求共享 forward pass, 提升吞吐
+       需要: batch 维度 > 1 的全面支持
+       预期: 吞吐 +2-4x (延迟不变)
+       状态: 未实现
