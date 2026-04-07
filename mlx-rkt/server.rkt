@@ -24,7 +24,7 @@
          web-server/web-server
          "mlx.rkt"
          "mlx-c-ffi.rkt"
-         "gemma4.rkt"
+         "gemma4-fast.rkt"
          "tokenizer.rkt")
 
 ;; ============================================================
@@ -236,7 +236,7 @@
         (define body (parse-json-body req))
         (define messages (hash-ref body 'messages '()))
         (define max-tokens (hash-ref body 'max_tokens
-                            (hash-ref body 'max_completion_tokens 256)))
+                            (hash-ref body 'max_completion_tokens 131072)))
         (define temperature (hash-ref body 'temperature 1.0))
         (define stream? (hash-ref body 'stream #f))
         (if (null? messages)
@@ -272,7 +272,7 @@
       (let ()
         (define body (parse-json-body req))
         (define prompt-text (hash-ref body 'prompt ""))
-        (define max-tokens (hash-ref body 'max_tokens 256))
+        (define max-tokens (hash-ref body 'max_tokens 131072))
         (define messages (list (hasheq 'role "user" 'content prompt-text)))
         (call-with-semaphore inference-lock
           (λ ()

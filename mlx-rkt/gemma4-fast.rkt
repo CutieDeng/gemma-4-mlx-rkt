@@ -26,6 +26,10 @@
          make-kv-cache
          ;; Config accessors
          gemma4-config-num-hidden-layers
+         gemma4-config-hidden-size
+         gemma4-config-bits
+         gemma4-config-group-size
+         gemma4-config-quant-mode
          ;; KV cache accessors
          kv-cache-keys kv-cache-values kv-cache-offset
          set-kv-cache-keys! set-kv-cache-values! set-kv-cache-offset!)
@@ -451,7 +455,12 @@
 ;; Full model forward
 ;; ============================================================
 
-(define (gemma4-forward weights cfg input-ids kv-caches)
+;; #:vision-embeds — if provided (and not #f), an MLX array [B, N, hidden]
+;; of projected vision features to insert at image_token_id positions.
+;; #:image-token-id — the token ID marking image placeholder positions.
+(define (gemma4-forward weights cfg input-ids kv-caches
+                        #:vision-embeds [vision-embeds #f]
+                        #:image-token-id [image-token-id 258880])
   (define seq-len (length input-ids))
   (define B 1)
 
@@ -462,10 +471,6 @@
   (define embed-dtype (mx-dtype embed-w))
 
   ;; OPT 12: Gather-then-dequantize.
-  ;; The old path dequantized the full ~262k × hidden table (~2.7 GB) on every
-  ;; call, then took seq_len rows. Instead, gather rows from the packed
-  ;; (weights, scales, biases) first and dequantize only those — turns a
-  ;; vocab-sized op into a seq_len-sized op.
   (define h
     (cond
       [(eq? embed-dtype 'uint32)
@@ -482,9 +487,30 @@
        (define rows (mx-take embed-w token-arr 0))
        (mx-reshape rows (list B seq-len (gemma4-config-hidden-size cfg)))]))
 
+  ;; Multimodal: replace image_token_id positions with vision embeddings
+  ;; in the UNSCALED embedding space, then apply embed_scale to everything.
+  ;; (HF reference scales after replacement, not before.)
+  (define h-replaced
+    (if vision-embeds
+        (let ()
+          (define hidden (gemma4-config-hidden-size cfg))
+          (define num-vision (list-ref (mx-shape vision-embeds) 1))
+          ;; Find first image_token_id position (start of contiguous block)
+          (define start-pos
+            (for/first ([i (in-range seq-len)]
+                        #:when (= (list-ref input-ids i) image-token-id))
+              i))
+          (when (not start-pos)
+            (error 'gemma4-forward "vision-embeds given but no image_token_id in input"))
+          ;; Single slice-update: replace positions [start .. start+num_vision)
+          (mx-slice-update h vision-embeds
+                           (list 0 start-pos 0)
+                           (list B (+ start-pos num-vision) hidden)))
+        h))
+
   ;; OPT 13: bf16 scalar — without astype, fp32 scale would promote h to fp32
   ;; for the entire forward pass (and the KV cache).
-  (define h-scaled (mx* h (mx-astype (mx-from-float (gemma4-config-embed-scale cfg)) 'bfloat16)))
+  (define h-final (mx* h-replaced (mx-astype (mx-from-float (gemma4-config-embed-scale cfg)) 'bfloat16)))
 
   (define is-decode (= seq-len 1))
 
@@ -524,7 +550,7 @@
   ;; Run through layers (using pre-computed keys)
   (define layer-types (gemma4-config-layer-types cfg))
   (define final-h
-    (for/fold ([h h-scaled])
+    (for/fold ([h h-final])
               ([i (in-range (gemma4-config-num-hidden-layers cfg))])
       (define is-full (string=? (vector-ref layer-types i) "full_attention"))
       (define mask (if is-full global-mask sliding-mask))
@@ -563,7 +589,10 @@
 ;; Load model
 ;; ============================================================
 
-(define (load-gemma4-model model-dir)
+;; Load model weights with optional prefix filter.
+;; #:mode 'text  — load only language_model.* weights (skip vision, save ~1-2 GB)
+;; #:mode 'full  — load everything (needed for multimodal inference)
+(define (load-gemma4-model model-dir #:mode [mode 'text])
   (printf "Loading config...\n")
   (define cfg (parse-config (build-path model-dir "config.json")))
   (printf "  ~a layers, hidden=~a, heads=~a, vocab=~a\n"
@@ -574,13 +603,21 @@
   (printf "  quantization: ~a-bit, group_size=~a\n"
           (gemma4-config-bits cfg)
           (gemma4-config-group-size cfg))
+  (printf "  load mode: ~a\n" mode)
+
+  ;; Prefix filter for text-only mode
+  (define (keep-weight? key)
+    (case mode
+      [(text) (string-prefix? key "language_model.")]
+      [else #t]))
 
   ;; OPT 3: Build pre-computed weight key cache
   (set! *layer-keys* (build-layer-keys (gemma4-config-num-hidden-layers cfg)))
   (printf "  Pre-computed ~a layer key sets\n" (vector-length *layer-keys*))
 
-  ;; Load all safetensors shards
+  ;; Load safetensors shards (with optional prefix filter)
   (define weights (make-hash))
+  (define skipped 0)
   (define index-path (build-path model-dir "model.safetensors.index.json"))
 
   (cond
@@ -594,14 +631,23 @@
        (flush-output)
        (define shard-weights (mx-load-safetensors path))
        (for ([(k v) (in-hash shard-weights)])
-         (hash-set! weights k v)))]
+         (if (keep-weight? k)
+             (hash-set! weights k v)
+             (set! skipped (add1 skipped)))))]
     [else
      (define path (path->string (build-path model-dir "model.safetensors")))
      (printf "  Loading ~a...\n" path)
-     (set! weights (mx-load-safetensors path))])
+     (define all-weights (mx-load-safetensors path))
+     (for ([(k v) (in-hash all-weights)])
+       (if (keep-weight? k)
+           (hash-set! weights k v)
+           (set! skipped (add1 skipped))))])
 
-  (printf "  Loaded ~a weight tensors\n" (hash-count weights))
+  (printf "  Loaded ~a weight tensors" (hash-count weights))
+  (when (> skipped 0) (printf " (skipped ~a non-~a)" skipped mode))
+  (printf "\n")
   (mx-memory-info)
+  (printf "Model loaded.\n")
 
   (values cfg weights))
 
@@ -613,12 +659,16 @@
 (define gc-counter 0)
 (define gc-interval 5)  ; collect every N tokens
 
-(define (gemma4-generate-step weights cfg token-ids kv-caches)
+(define (gemma4-generate-step weights cfg token-ids kv-caches
+                              #:vision-embeds [vision-embeds #f]
+                              #:image-token-id [image-token-id 258880])
   ;; Periodic minor GC to flush will-executor and free MLX arrays
   (set! gc-counter (add1 gc-counter))
   (when (= (modulo gc-counter gc-interval) 0)
     (collect-garbage 'minor))
-  (define logits (gemma4-forward weights cfg token-ids kv-caches))
+  (define logits (gemma4-forward weights cfg token-ids kv-caches
+                                 #:vision-embeds vision-embeds
+                                 #:image-token-id image-token-id))
   (define last-logits (mx-slice logits
                                 (list 0 (sub1 (length token-ids)) 0)
                                 (list 1 (length token-ids)

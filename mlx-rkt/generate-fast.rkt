@@ -43,9 +43,8 @@
 (define tok (make-tokenizer model-dir))
 (printf "Tokenizer ready.\n")
 
-;; Load model
+;; Load model (text-only — skip 358 vision weights)
 (define-values (cfg weights) (load-gemma4-model model-dir))
-(printf "Model loaded.\n")
 
 ;; Compile decode step (OPT 6)
 (printf "Compiling decode step...\n")
