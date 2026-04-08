@@ -654,6 +654,25 @@
   #:c-id mlx_slice_update)
 
 ;; ============================================================
+;; Random
+;; ============================================================
+
+;; int mlx_random_key(mlx_array* res, uint64_t seed)
+(define-mlx mlx_random_key*
+  (_fun _pointer _uint64 -> _int)
+  #:c-id mlx_random_key)
+
+;; int mlx_random_categorical(mlx_array* res, mlx_array logits, int axis,
+;;     mlx_array key /* may be null */, mlx_stream s)
+(define-mlx mlx_random_categorical*
+  (_fun _pointer _mlx-handle _int _mlx-handle _mlx-handle -> _int)
+  #:c-id mlx_random_categorical)
+
+;; int mlx_random_seed(uint64_t seed)
+(define-mlx mlx_random_seed
+  (_fun _uint64 -> _int))
+
+;; ============================================================
 ;; Async eval
 ;; ============================================================
 

@@ -30,12 +30,19 @@
 (require racket/string
          racket/format
          racket/list
+         racket/cmdline
          "mlx.rkt"
          "mlx-c-ffi.rkt"
          "gemma4-fast.rkt"
          "tokenizer.rkt")
 
 (define model-dir "/Users/cutiedeng/Y2026/M04/D04/gemma-4-31b.test/gemma-4-31b-6bit")
+
+(command-line
+ #:program "generate-fast"
+ #:once-each
+ ["--model" dir "Model directory" (set! model-dir dir)]
+)
 
 ;; Load tokenizer
 (printf "Loading tokenizer...\n")

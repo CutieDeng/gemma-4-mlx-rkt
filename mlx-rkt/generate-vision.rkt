@@ -19,9 +19,12 @@
 
 (define model-dir "/Users/cutiedeng/Y2026/M04/D04/gemma-4-31b.test/gemma-4-31b-6bit")
 
-;; Parse command line: optional image path
+;; Parse command line
 (define image-path
   (command-line
+   #:program "generate-vision"
+   #:once-each
+   ["--model" dir "Model directory" (set! model-dir dir)]
    #:args ([path #f])
    path))
 

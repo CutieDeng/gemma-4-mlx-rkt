@@ -384,7 +384,12 @@
        (define m-shape (mx-shape mask))
        (define m-len (list-ref m-shape (sub1 (length m-shape))))
        (if (> m-len k-len)
-           (values (mx-slice mask (make-list (length m-shape) 0) m-shape) "array")
+           ;; Trim mask's last dim to match actual KV cache length
+           ;; (happens when sliding window trimming reduces cache size)
+           (let ([trimmed-shape
+                  (append (take m-shape (sub1 (length m-shape)))
+                          (list k-len))])
+             (values (mx-slice mask (make-list (length m-shape) 0) trimmed-shape) "array"))
            (values mask "array"))]
       [else (values #f "")]))
 
@@ -661,7 +666,8 @@
 
 (define (gemma4-generate-step weights cfg token-ids kv-caches
                               #:vision-embeds [vision-embeds #f]
-                              #:image-token-id [image-token-id 258880])
+                              #:image-token-id [image-token-id 258880]
+                              #:temperature [temperature 0.0])
   ;; Periodic minor GC to flush will-executor and free MLX arrays
   (set! gc-counter (add1 gc-counter))
   (when (= (modulo gc-counter gc-interval) 0)
@@ -675,7 +681,14 @@
                                       (gemma4-config-vocab-size cfg))))
   (define squeezed (mx-reshape last-logits
                                 (list (gemma4-config-vocab-size cfg))))
-  (define token-id (mx-argmax squeezed #:axis 0))
+  (define token-id
+    (if (> temperature 0.0)
+        ;; Temperature sampling: scale logits then sample from categorical
+        (let ([scaled (mx* squeezed
+                           (mx-from-float (/ 1.0 temperature)))])
+          (mx-random-categorical scaled #:axis 0))
+        ;; Greedy: argmax
+        (mx-argmax squeezed #:axis 0)))
   (mx-eval! token-id)
   (mx-item-int token-id))
 

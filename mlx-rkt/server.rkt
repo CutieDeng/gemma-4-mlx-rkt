@@ -61,7 +61,7 @@
 ;; Global state
 ;; ============================================================
 
-(define model-id "gemma-4-31b-6bit")
+(define model-id #f) ;; set from model-dir at startup
 (define *cfg* #f)
 (define *weights* #f)
 (define *tok* #f)
@@ -184,11 +184,14 @@
 
 (define (generate-completion messages max-tokens temperature stream-out
                              #:cancel-box [cancel-box #f])
-  (dbg "=== generate-completion start === stream-out=~a max-tokens=~a"
+  ;; Ensure temperature is a float (JSON may send integer 1 instead of 1.0)
+  (define temp (exact->inexact temperature))
+  (dbg "=== generate-completion start === stream-out=~a max-tokens=~a temperature=~a"
        (if stream-out
            (format "port(closed?=~a)" (port-closed? stream-out))
            "#f")
-       max-tokens)
+       max-tokens
+       temp)
 
   ;; Build prompt from messages
   (define chat-pairs
@@ -205,7 +208,8 @@
   ;; Prefill
   (define t0 (current-inexact-milliseconds))
   (define first-token
-    (gemma4-generate-step *weights* *cfg* token-ids kv-caches))
+    (gemma4-generate-step *weights* *cfg* token-ids kv-caches
+                          #:temperature temp))
   (define t1 (current-inexact-milliseconds))
   (define prompt-tps
     (/ (* (length token-ids) 1000.0) (max 1.0 (- t1 t0))))
@@ -323,7 +327,8 @@
            [else
             (define next-tok
               (gemma4-generate-step *weights* *cfg*
-                                    (list prev-token) kv-caches))
+                                    (list prev-token) kv-caches
+                                    #:temperature temp))
             (loop next-tok prev-token (add1 count))]
          ) ;; cond — post-emit check
         ] ;; else — normal decode
@@ -341,10 +346,11 @@
   (define gen-count (length generated-tokens))
   (define gen-tps (/ (* gen-count 1000.0) (max 1.0 (- t-end t1))))
   (fprintf (current-error-port)
-           "[~a] prompt=~a tok (~a tok/s) gen=~a tok (~a tok/s)~a\n"
+           "[~a] prompt=~a tok (~a tok/s) gen=~a tok (~a tok/s) temp=~a~a\n"
            req-id
            (length token-ids) (~r prompt-tps #:precision 1)
            gen-count (~r gen-tps #:precision 1)
+           temp
            (if client-disconnected? " [cancelled]" ""))
 
   ;; Clean up generated text — strip trailing turn markers
@@ -640,6 +646,13 @@
 ;; ============================================================
 
 (define (start-server model-dir host port)
+  ;; Derive model-id from directory name
+  (set! model-id
+    (let-values ([(_base name _must-be-dir?)
+                  (split-path (string->path model-dir))])
+      (path->string name)))
+  (printf "Model ID: ~a\n" model-id)
+
   ;; Load tokenizer
   (printf "Loading tokenizer from ~a ...\n" model-dir)
   (flush-output)

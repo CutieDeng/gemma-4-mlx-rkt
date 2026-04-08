@@ -263,6 +263,23 @@
   (read-result res))
 
 ;; ============================================================
+;; Random / sampling
+;; ============================================================
+
+;; Sample from categorical distribution over logits (unnormalized log-probs).
+;; axis: the axis along which to sample (default -1 = last).
+;; Returns an array of sampled indices.
+(define (mx-random-categorical logits #:axis [axis -1])
+  (define res (make-result-buf))
+  ;; Pass null key (0) to use MLX's default global RNG state
+  (mlx_random_categorical* res logits axis #f default-stream)
+  (read-result res))
+
+;; Seed the MLX global random number generator.
+(define (mx-random-seed! seed)
+  (mlx_random_seed seed))
+
+;; ============================================================
 ;; Indexing ops
 ;; ============================================================
 
