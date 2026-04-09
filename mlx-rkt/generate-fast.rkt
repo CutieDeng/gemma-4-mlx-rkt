@@ -98,22 +98,25 @@
 (printf "\nPrefilling (chunk=~a)...\n" prefill-chunk)
 (flush-output)
 (define t0 (current-inexact-milliseconds))
+(define prefill-chunks (chunk-list token-ids prefill-chunk))
 (define first-token
-  (let ([chunks (chunk-list token-ids prefill-chunk)])
-    (let loop ([cs chunks] [last-pred 0] [done 0])
-      (cond
-        [(null? cs) last-pred]
-        [else
-         ;; Memory check between chunks — abort cleanly if a single chunk would OOM.
-         (define active (mx-active-memory-mb))
-         (when (> active max-memory-mb)
-           (printf "\n[ABORT during prefill: active=~a MB exceeds budget ~a MB after ~a/~a tokens]\n"
-                   (~r active #:precision 0) max-memory-mb done (length token-ids))
-           (flush-output)
-           (exit 1))
-         (define pred (gemma4-generate-step weights cfg (car cs) kv-caches))
-         (mx-clear-cache!)  ; drain intermediate buffers between chunks
-         (loop (cdr cs) pred (+ done (length (car cs))))]))))
+  (let loop ([cs prefill-chunks] [last-pred 0] [done 0])
+    (cond
+      [(null? cs) last-pred]
+      [else
+       ;; Memory check between chunks — abort cleanly if a single chunk would OOM.
+       (define active (mx-active-memory-mb))
+       (when (> active max-memory-mb)
+         (printf "\n[ABORT during prefill: active=~a MB exceeds budget ~a MB after ~a/~a tokens]\n"
+                 (~r active #:precision 0) max-memory-mb done (length token-ids))
+         (flush-output)
+         (exit 1))
+       (define pred (gemma4-generate-step weights cfg (car cs) kv-caches))
+       (mx-clear-cache!)  ; drain intermediate buffers between chunks
+       (loop (cdr cs) pred (+ done (length (car cs))))]
+    ) ;; prefill chunk loop
+  ) ;; first-token
+)
 (define t1 (current-inexact-milliseconds))
 (printf "Prefill: ~a tokens in ~a ms (~a tok/s)\n"
         (length token-ids)

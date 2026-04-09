@@ -901,10 +901,9 @@
   (set! *kv-quant-bits* kv-qbits)
   (set! *max-memory-mb* max-mem)
   ;; Derive model-id from directory name
-  (set! model-id
-    (let-values ([(_base name _must-be-dir?)
-                  (split-path (string->path model-dir))])
-      (path->string name)))
+  (define-values (_base model-name _must-be-dir?)
+    (split-path (string->path model-dir)))
+  (set! model-id (path->string model-name))
   (printf "Model ID: ~a\n" model-id)
 
   ;; Load tokenizer

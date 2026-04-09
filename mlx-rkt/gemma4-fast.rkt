@@ -488,13 +488,15 @@
   (define keys-reshaped (mx-reshape keys-raw (list B L n-kv-heads head-dim)))
 
   (define values-raw
-    (if use-k-eq-v
-        keys-reshaped
-        (mx-reshape
-         (qlinear weights
-                  (layer-keys-attn-v-proj-w lk) (layer-keys-attn-v-proj-s lk) (layer-keys-attn-v-proj-b lk)
-                  x cfg)
-         (list B L n-kv-heads head-dim))))
+    (cond
+      [use-k-eq-v keys-reshaped]
+      [else
+       (define v-proj (qlinear weights
+                                (layer-keys-attn-v-proj-w lk) (layer-keys-attn-v-proj-s lk) (layer-keys-attn-v-proj-b lk)
+                                x cfg))
+       (mx-reshape v-proj (list B L n-kv-heads head-dim))]
+    ) ;; values-raw
+  )
 
   ;; Norms — only Q and K are normalized; V has no norm weights
   (define q-normed (rms-norm weights (layer-keys-attn-q-norm lk) queries eps))
@@ -533,15 +535,21 @@
        (define k-len new-offset)
        (define m-shape (mx-shape mask))
        (define m-len (list-ref m-shape (sub1 (length m-shape))))
-       (if (> m-len k-len)
-           ;; Trim mask's last dim to match actual KV cache length
-           ;; (happens when sliding window trimming reduces cache size)
-           (let ([trimmed-shape
-                  (append (take m-shape (sub1 (length m-shape)))
-                          (list k-len))])
-             (values (mx-slice mask (make-list (length m-shape) 0) trimmed-shape) "array"))
-           (values mask "array"))]
-      [else (values #f "")]))
+       (cond
+         [(> m-len k-len)
+          ;; Trim mask's last dim to match actual KV cache length
+          ;; (happens when sliding window trimming reduces cache size)
+          (define trimmed-shape
+            (append (take m-shape (sub1 (length m-shape)))
+                    (list k-len)))
+          (define trimmed-mask
+            (mx-slice mask (make-list (length m-shape) 0) trimmed-shape))
+          (values trimmed-mask "array")]
+         [else (values mask "array")]
+       ) ;; mask trim cond
+       ]
+      [else (values #f "")])
+  ) ;; attn-mask / mask-mode
 
   (define attn-scale (expt head-dim -0.5))
   (define attn-out (mx-sdpa q-roped cached-k cached-v attn-scale
@@ -584,9 +592,12 @@
 
   ;; Layer scalar
   (define scalar-key (layer-keys-layer-scalar lk))
-  (if (has-weight? weights scalar-key)
-      (mx* h6 (get-weight weights scalar-key))
-      h6))
+  (cond
+    [(has-weight? weights scalar-key)
+     (mx* h6 (get-weight weights scalar-key))]
+    [else h6]
+  ) ;; layer output with scalar
+) ;; decoder-layer-forward
 
 ;; ============================================================
 ;; Mask creation (only used during prefill)
@@ -645,28 +656,32 @@
        (mx-reshape deq (list B seq-len (gemma4-config-hidden-size cfg)))]
       [else
        (define rows (mx-take embed-w token-arr 0))
-       (mx-reshape rows (list B seq-len (gemma4-config-hidden-size cfg)))]))
+       (mx-reshape rows (list B seq-len (gemma4-config-hidden-size cfg)))]
+    ) ;; h embedding
+  )
 
   ;; Multimodal: replace image_token_id positions with vision embeddings
   ;; in the UNSCALED embedding space, then apply embed_scale to everything.
   ;; (HF reference scales after replacement, not before.)
   (define h-replaced
-    (if vision-embeds
-        (let ()
-          (define hidden (gemma4-config-hidden-size cfg))
-          (define num-vision (list-ref (mx-shape vision-embeds) 1))
-          ;; Find first image_token_id position (start of contiguous block)
-          (define start-pos
-            (for/first ([i (in-range seq-len)]
-                        #:when (= (list-ref input-ids i) image-token-id))
-              i))
-          (when (not start-pos)
-            (error 'gemma4-forward "vision-embeds given but no image_token_id in input"))
-          ;; Single slice-update: replace positions [start .. start+num_vision)
-          (mx-slice-update h vision-embeds
-                           (list 0 start-pos 0)
-                           (list B (+ start-pos num-vision) hidden)))
-        h))
+    (cond
+      [vision-embeds
+       (define hidden (gemma4-config-hidden-size cfg))
+       (define num-vision (list-ref (mx-shape vision-embeds) 1))
+       ;; Find first image_token_id position (start of contiguous block)
+       (define start-pos
+         (for/first ([i (in-range seq-len)]
+                     #:when (= (list-ref input-ids i) image-token-id))
+           i))
+       (when (not start-pos)
+         (error 'gemma4-forward "vision-embeds given but no image_token_id in input"))
+       ;; Single slice-update: replace positions [start .. start+num_vision)
+       (mx-slice-update h vision-embeds
+                        (list 0 start-pos 0)
+                        (list B (+ start-pos num-vision) hidden))]
+      [else h]
+    ) ;; h-replaced
+  )
 
   ;; OPT 13: bf16 scalar — without astype, fp32 scale would promote h to fp32
   ;; for the entire forward pass (and the KV cache).
@@ -677,35 +692,33 @@
   ;; === OPT 1: Only create masks during prefill ===
   ;; Decode full-attention: use "causal" mask-mode (no array allocation)
   ;; Decode sliding-attention: still needs explicit mask
-  (define-values (global-mask sliding-mask)
-    (if is-decode
-        (let ()
-          (define first-sliding-idx
-            (for/first ([i (in-range (vector-length (gemma4-config-layer-types cfg)))]
-                        #:when (string=? (vector-ref (gemma4-config-layer-types cfg) i) "sliding_attention"))
-              i))
-          (define sliding-offset
-            (if first-sliding-idx (kv-cache-offset (vector-ref kv-caches first-sliding-idx)) 0))
-          (values #f
-                  (create-sliding-window-mask seq-len sliding-offset
-                                              (gemma4-config-sliding-window cfg))))
-        (let ()
-          (define layer-types-v (gemma4-config-layer-types cfg))
-          (define first-full-idx
-            (for/first ([i (in-range (vector-length layer-types-v))]
-                        #:when (string=? (vector-ref layer-types-v i) "full_attention"))
-              i))
-          (define first-sliding-idx
-            (for/first ([i (in-range (vector-length layer-types-v))]
-                        #:when (string=? (vector-ref layer-types-v i) "sliding_attention"))
-              i))
-          (define global-offset
-            (if first-full-idx (kv-cache-offset (vector-ref kv-caches first-full-idx)) 0))
-          (define sliding-offset
-            (if first-sliding-idx (kv-cache-offset (vector-ref kv-caches first-sliding-idx)) 0))
-          (values (create-causal-mask seq-len global-offset)
-                  (create-sliding-window-mask seq-len sliding-offset
-                                              (gemma4-config-sliding-window cfg))))))
+  (define layer-types-v (gemma4-config-layer-types cfg))
+  (define first-sliding-idx
+    (for/first ([i (in-range (vector-length layer-types-v))]
+                #:when (string=? (vector-ref layer-types-v i) "sliding_attention"))
+      i))
+  (define sliding-offset
+    (if first-sliding-idx
+        (kv-cache-offset (vector-ref kv-caches first-sliding-idx))
+        0))
+  (define sliding-mask
+    (create-sliding-window-mask seq-len sliding-offset
+                                (gemma4-config-sliding-window cfg)))
+  (define global-mask
+    (cond
+      [is-decode #f]
+      [else
+       (define first-full-idx
+         (for/first ([i (in-range (vector-length layer-types-v))]
+                     #:when (string=? (vector-ref layer-types-v i) "full_attention"))
+           i))
+       (define global-offset
+         (if first-full-idx
+             (kv-cache-offset (vector-ref kv-caches first-full-idx))
+             0))
+       (create-causal-mask seq-len global-offset)]
+    ) ;; global-mask
+  )
 
   ;; Run through layers (using pre-computed keys)
   (define layer-types (gemma4-config-layer-types cfg))
@@ -735,13 +748,18 @@
                             #:bits (gemma4-config-bits cfg)
                             #:mode (gemma4-config-quant-mode cfg))]
       [else
-       (mx-matmul normed (mx-transpose embed-w))]))
+       (mx-matmul normed (mx-transpose embed-w))]
+    ) ;; logits
+  )
 
   (define softcap (gemma4-config-final-logit-softcapping cfg))
-  (if softcap
-      (let ([sc (mx-astype (mx-from-float softcap) 'bfloat16)])
-        (mx* (mx-tanh (mx/ logits sc)) sc))
-      logits))
+  (cond
+    [softcap
+     (define sc (mx-astype (mx-from-float softcap) 'bfloat16))
+     (mx* (mx-tanh (mx/ logits sc)) sc)]
+    [else logits]
+  ) ;; softcapped logits
+)
 
 ;; ============================================================
 ;; Load model
@@ -833,13 +851,16 @@
   (define squeezed (mx-reshape last-logits
                                 (list (gemma4-config-vocab-size cfg))))
   (define token-id
-    (if (> temperature 0.0)
-        ;; Temperature sampling: scale logits then sample from categorical
-        (let ([scaled (mx* squeezed
-                           (mx-from-float (/ 1.0 temperature)))])
-          (mx-random-categorical scaled #:axis 0))
-        ;; Greedy: argmax
-        (mx-argmax squeezed #:axis 0)))
+    (cond
+      [(> temperature 0.0)
+       ;; Temperature sampling: scale logits then sample from categorical
+       (define scaled (mx* squeezed (mx-from-float (/ 1.0 temperature))))
+       (mx-random-categorical scaled #:axis 0)]
+      [else
+       ;; Greedy: argmax
+       (mx-argmax squeezed #:axis 0)]
+    ) ;; token-id
+  )
   (mx-eval! token-id)
   ;; Pin the token-id so arena-sweep! doesn't free it before mx-item-int
   (mx-pin! token-id)
@@ -897,11 +918,14 @@
                                   (layer-keys-attn-k-proj-b lk) x cfg)
                          (list 1 1 n-kv-heads head-dim)))
   (define values-raw
-    (if use-k-eq-v
-        keys-reshaped
-        (mx-reshape (qlinear weights (layer-keys-attn-v-proj-w lk) (layer-keys-attn-v-proj-s lk)
-                             (layer-keys-attn-v-proj-b lk) x cfg)
-                    (list 1 1 n-kv-heads head-dim))))
+    (cond
+      [use-k-eq-v keys-reshaped]
+      [else
+       (define v-proj (qlinear weights (layer-keys-attn-v-proj-w lk) (layer-keys-attn-v-proj-s lk)
+                                (layer-keys-attn-v-proj-b lk) x cfg))
+       (mx-reshape v-proj (list 1 1 n-kv-heads head-dim))]
+    ) ;; values-raw
+  )
 
   ;; Norms — only Q and K are normalized; V has no norm weights
   (define q-normed (rms-norm weights (layer-keys-attn-q-norm lk) queries eps))
@@ -949,10 +973,15 @@
   (define h6 (mx+ residual2 (rms-norm weights (layer-keys-post-feedforward-layernorm lk) mlp-out eps)))
   ;; Layer scalar
   (define scalar-key (layer-keys-layer-scalar lk))
-  (define h-final (if (has-weight? weights scalar-key)
-                      (mx* h6 (get-weight weights scalar-key))
-                      h6))
-  (values h-final new-k new-v))
+  (define h-final
+    (cond
+      [(has-weight? weights scalar-key)
+       (mx* h6 (get-weight weights scalar-key))]
+      [else h6]
+    ) ;; h-final
+  )
+  (values h-final new-k new-v)
+) ;; decoder-layer-decode-compiled
 
 ;; Create and compile the decode closure
 (define (make-compiled-decode-step weights cfg)
@@ -989,19 +1018,20 @@
     (define offset-arr (mx-vector-array-get input-vec 1))
 
     ;; Embedding — gather 1 row from quantized table, dequantize
-    (define h
-      (if embed-is-quantized
-          (let ([row-w (mx-take embed-w token-id-arr 0)]
-                [row-s (mx-take embed-s token-id-arr 0)]
-                [row-b (mx-take embed-b token-id-arr 0)])
-            (mx* (mx-reshape (mx-dequantize row-w row-s row-b
-                                            #:group-size group-size
-                                            #:bits quant-bits)
-                             (list 1 1 hidden-size))
-                 embed-scale-arr))
-          (mx* (mx-reshape (mx-take embed-w token-id-arr 0)
-                           (list 1 1 hidden-size))
-               embed-scale-arr)))
+    (define raw-embed
+      (cond
+        [embed-is-quantized
+         (define row-w (mx-take embed-w token-id-arr 0))
+         (define row-s (mx-take embed-s token-id-arr 0))
+         (define row-b (mx-take embed-b token-id-arr 0))
+         (mx-dequantize row-w row-s row-b
+                        #:group-size group-size
+                        #:bits quant-bits)]
+        [else (mx-take embed-w token-id-arr 0)]
+      ) ;; raw-embed
+    )
+    (define h (mx* (mx-reshape raw-embed (list 1 1 hidden-size))
+                   embed-scale-arr))
 
     ;; All layers
     (define-values (final-h all-kvs)
@@ -1017,16 +1047,22 @@
     ;; Final norm + LM head
     (define normed (rms-norm weights "language_model.model.norm.weight" final-h eps))
     (define logits
-      (if embed-is-quantized
-          (mx-quantized-matmul normed embed-w embed-s embed-b
-                               #:transpose #t
-                               #:group-size (gemma4-config-group-size cfg)
-                               #:bits (gemma4-config-bits cfg)
-                               #:mode (gemma4-config-quant-mode cfg))
-          (mx-matmul normed (mx-transpose embed-w))))
-    (define capped (if softcap-arr
-                       (mx* (mx-tanh (mx/ logits softcap-arr)) softcap-arr)
-                       logits))
+      (cond
+        [embed-is-quantized
+         (mx-quantized-matmul normed embed-w embed-s embed-b
+                              #:transpose #t
+                              #:group-size (gemma4-config-group-size cfg)
+                              #:bits (gemma4-config-bits cfg)
+                              #:mode (gemma4-config-quant-mode cfg))]
+        [else (mx-matmul normed (mx-transpose embed-w))]
+      ) ;; logits
+    )
+    (define capped
+      (cond
+        [softcap-arr (mx* (mx-tanh (mx/ logits softcap-arr)) softcap-arr)]
+        [else logits]
+      ) ;; capped
+    )
 
     ;; Argmax
     (define next-token (mx-argmax (mx-reshape capped (list vocab-size)) #:axis 0))
