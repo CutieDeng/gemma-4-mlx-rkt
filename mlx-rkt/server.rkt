@@ -979,8 +979,7 @@
 (module+ main
   (define host "127.0.0.1")
   (define port 8080)
-  (define model-dir
-    "/Users/cutiedeng/Y2026/M04/D04/gemma-4-31b.test/gemma-4-31b-6bit")
+  (define model-dir #f)
   (define kv-qbits #f)
   (define max-mem 50000)
 
@@ -998,6 +997,17 @@
    ["--libmlxc-path" _path "Path to libmlxc shared library (handled in pre-scan)"
     (void)]
   ) ;; command-line
+
+  ;; --model is required: no hardcoded default
+  (unless model-dir
+    (fprintf (current-error-port)
+             "[ERROR] --model <dir> is required.\n")
+    (fprintf (current-error-port)
+             "  Usage: mlx-rkt-server --model <path-to-gemma4-model-dir> [options]\n")
+    (fprintf (current-error-port)
+             "  Run with --help to see all options.\n")
+    (exit 1)
+  ) ;; unless
 
   (start-server model-dir host port
                 #:kv-quant-bits kv-qbits
