@@ -1,18 +1,107 @@
 #lang racket/base
 
 (require ffi/unsafe
-         ffi/unsafe/define)
+         ffi/unsafe/define
+         racket/string)
 
 (provide (all-defined-out))
 
 ;; ============================================================
-;; Load libmlxc
+;; Load libmlxc — path is configurable via *libmlxc-path* parameter
 ;; ============================================================
+;;
+;; Path resolution order:
+;;   1. --libmlxc-path CLI flag (scanned from argv below)
+;;   2. MLX_LIBMLXC_PATH environment variable
+;;   3. default: /opt/homebrew/lib/libmlxc
+;;
+;; The argv pre-scan happens HERE (in the FFI module body) rather than
+;; in server.rkt because in Racket, required modules run their bodies
+;; before the requiring module's top-level expressions execute. So any
+;; putenv in server.rkt would run too late.
+
+(define (pre-scan-libmlxc-argv!)
+  (define argv (current-command-line-arguments))
+  (define n (vector-length argv))
+  (let loop ([i 0])
+    (cond
+      [(>= i n) (void)]
+      [(and (string=? (vector-ref argv i) "--libmlxc-path")
+            (< (add1 i) n))
+       (putenv "MLX_LIBMLXC_PATH" (vector-ref argv (add1 i)))]
+      [else (loop (add1 i))])
+  ) ;; let loop
+) ;; pre-scan-libmlxc-argv!
+
+(pre-scan-libmlxc-argv!)
+
+(define *libmlxc-path*
+  (make-parameter
+   (or (getenv "MLX_LIBMLXC_PATH")
+       "/opt/homebrew/lib/libmlxc")
+  ) ;; make-parameter
+) ;; *libmlxc-path*
 
 (define libmlxc
-  (ffi-lib "/opt/homebrew/lib/libmlxc"))
+  (with-handlers
+    ([exn:fail?
+      (λ (e)
+        (define path (*libmlxc-path*))
+        (fprintf (current-error-port)
+                 "\n[FATAL] Cannot load libmlxc from ~a\n" path)
+        (fprintf (current-error-port)
+                 "  Error: ~a\n" (exn-message e))
+        (fprintf (current-error-port)
+                 "  Possible fixes:\n")
+        (fprintf (current-error-port)
+                 "    1. Install mlx-c:  pip install mlx  (includes libmlxc)\n")
+        (fprintf (current-error-port)
+                 "    2. Build from source:  https://github.com/ml-explore/mlx-c\n")
+        (fprintf (current-error-port)
+                 "    3. Set path:  MLX_LIBMLXC_PATH=/path/to/libmlxc racket ...\n")
+        (fprintf (current-error-port)
+                 "    4. Pass to server:  --libmlxc-path /path/to/libmlxc\n\n")
+        (raise e)
+      )])
+    (ffi-lib (*libmlxc-path*))
+  ) ;; with-handlers
+) ;; libmlxc
 
 (define-ffi-definer define-mlx libmlxc)
+
+;; ============================================================
+;; Interface probe — verify critical symbols exist at load time
+;; ============================================================
+;; Rather than crashing deep in inference with an opaque FFI error,
+;; check a few sentinel symbols up front.
+
+(define (check-mlx-interface!)
+  (define sentinels
+    '("mlx_metal_is_available"
+      "mlx_array_new"
+      "mlx_stream_free"
+      "mlx_load_safetensors"))
+  (define missing
+    (for/list ([sym (in-list sentinels)]
+               #:when (not (ffi-obj-ref sym libmlxc (λ () #f))))
+      sym
+    ) ;; for/list
+  ) ;; missing
+  (cond
+    [(null? missing)
+     (fprintf (current-error-port)
+              "[INFO] libmlxc loaded from ~a — interface OK\n"
+              (*libmlxc-path*))]
+    [else
+     (fprintf (current-error-port)
+              "[WARN] libmlxc missing symbols: ~a\n"
+              (string-join missing ", "))
+     (fprintf (current-error-port)
+              "  Your libmlxc may be outdated or incompatible.\n")
+     (fprintf (current-error-port)
+              "  Expected: mlx-c compatible with mlx >= 0.20\n")]
+  ) ;; cond
+) ;; check-mlx-interface!
 
 ;; ============================================================
 ;; Handle types — all mlx-c handles are struct { void* ctx; }

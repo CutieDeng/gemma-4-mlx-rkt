@@ -900,6 +900,33 @@
                      #:max-memory-mb [max-mem 50000])
   (set! *kv-quant-bits* kv-qbits)
   (set! *max-memory-mb* max-mem)
+
+  ;; ── Pre-flight checks ──
+
+  ;; 1. Verify libmlxc interface
+  (check-mlx-interface!)
+
+  ;; 2. GPU availability (warning only — CPU fallback is handled by mlx)
+  (define gpu-ok?
+    (with-handlers ([exn:fail? (λ (e) #f)])
+      (mlx_metal_is_available)
+    ) ;; with-handlers
+  ) ;; gpu-ok?
+  (cond
+    [gpu-ok?
+     (printf "Metal GPU: available\n")]
+    [else
+     (fprintf (current-error-port)
+              "[WARN] Metal GPU not available — inference will run on CPU (very slow).\n")]
+  ) ;; cond gpu
+  (flush-output)
+
+  ;; 3. Validate model directory exists
+  (unless (directory-exists? model-dir)
+    (error 'start-server
+           "Model directory not found: ~a" model-dir)
+  ) ;; unless
+
   ;; Derive model-id from directory name
   (define-values (_base model-name _must-be-dir?)
     (split-path (string->path model-dir)))
@@ -968,6 +995,8 @@
     (set! kv-qbits (string->number bits))]
    ["--max-memory" mb "Max MLX memory in MB (default 50000)"
     (set! max-mem (string->number mb))]
+   ["--libmlxc-path" _path "Path to libmlxc shared library (handled in pre-scan)"
+    (void)]
   ) ;; command-line
 
   (start-server model-dir host port

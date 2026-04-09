@@ -67,8 +67,28 @@
   #:transparent)
 
 (define (parse-config config-path)
+  (unless (file-exists? config-path)
+    (error 'parse-config
+           "config.json not found at ~a — is this a valid model directory?"
+           config-path))
   (define js (call-with-input-file config-path read-json))
-  (define tc (hash-ref js 'text_config))
+
+  ;; Architecture check: this project only supports gemma4
+  (define model-type (hash-ref js 'model_type #f))
+  (when model-type
+    (unless (string-contains? (string-downcase model-type) "gemma")
+      (fprintf (current-error-port)
+               "[WARN] model_type is \"~a\" — this implementation only supports gemma4.\n"
+               model-type)
+      (fprintf (current-error-port)
+               "  Inference results may be incorrect for non-Gemma architectures.\n"))
+  ) ;; when model-type
+
+  (define tc
+    (hash-ref js 'text_config
+              (λ ()
+                (error 'parse-config
+                       "config.json has no 'text_config' key — not a Gemma4 model config"))))
   (define qc (hash-ref js 'quantization_config (λ () (hash-ref js 'quantization))))
   (define rope-params (hash-ref tc 'rope_parameters))
   (define sliding-rope (hash-ref rope-params 'sliding_attention))
@@ -843,6 +863,36 @@
   (printf "  Loaded ~a weight tensors" (hash-count weights))
   (when (> skipped 0) (printf " (skipped ~a non-~a)" skipped mode))
   (printf "\n")
+
+  ;; Early validation: check for essential weight keys
+  (define essential-keys
+    '("language_model.model.embed_tokens.weight"
+      "language_model.model.norm.weight"))
+  (define missing-keys
+    (for/list ([k (in-list essential-keys)]
+               #:when (not (hash-has-key? weights k)))
+      k
+    ) ;; for/list
+  ) ;; missing-keys
+  (unless (null? missing-keys)
+    (fprintf (current-error-port)
+             "[WARN] Missing essential weight keys: ~a\n"
+             (string-join missing-keys ", "))
+    (fprintf (current-error-port)
+             "  Model may be incomplete or for a different architecture.\n")
+  ) ;; unless
+
+  ;; Spot-check: at least layer 0 attention weights should exist
+  (define layer0-probe "language_model.model.layers.0.self_attn.q_proj.weight")
+  (unless (hash-has-key? weights layer0-probe)
+    (fprintf (current-error-port)
+             "[WARN] Layer 0 attention weights not found (~a)\n"
+             layer0-probe)
+    (fprintf (current-error-port)
+             "  Expected ~a layer weight sets but none detected.\n"
+             (gemma4-config-num-hidden-layers cfg))
+  ) ;; unless
+
   (mx-memory-info)
   (printf "Model loaded.\n")
 
