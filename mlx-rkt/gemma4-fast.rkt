@@ -31,7 +31,7 @@
          gemma4-config-group-size
          gemma4-config-quant-mode
          ;; KV cache accessors
-         kv-cache-keys kv-cache-values kv-cache-offset
+         kv-cache-keys kv-cache-values kv-cache-offset kv-cache-position
          set-kv-cache-keys! set-kv-cache-values! set-kv-cache-offset!
          clone-kv-caches
         free-kv-caches!)
@@ -178,15 +178,21 @@
   (mx-rms-norm x #f eps))
 
 ;; ============================================================
-;; OPT 2: GELU fast approximation
+;; GELU — gelu_pytorch_tanh (matches config hidden_activation)
 ;; ============================================================
-;; sigmoid(1.702 * x) * x — 3 ops instead of 5
+;; 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))
+;; All constants pre-cast to bf16 to avoid fp32 promotion (OPT 13).
 
-;; OPT 13: bf16 scalar to keep activations in bf16 (avoid fp32 promotion in mx*)
-(define gelu-scale (mx-astype (mx-from-float 1.702) 'bfloat16))
+(define gelu-coeff   (mx-astype (mx-from-float 0.044715) 'bfloat16))
+(define gelu-sqrt2pi (mx-astype (mx-from-float 0.7978845608028654) 'bfloat16))
+(define gelu-half    (mx-astype (mx-from-float 0.5) 'bfloat16))
+(define gelu-one     (mx-astype (mx-from-float 1.0) 'bfloat16))
 
-(define (mx-gelu-fast x)
-  (mx* (mx-sigmoid (mx* gelu-scale x)) x))
+(define (mx-gelu-tanh x)
+  (define x3 (mx* x (mx* x x)))
+  (define inner (mx* gelu-sqrt2pi (mx+ x (mx* gelu-coeff x3))))
+  (mx* gelu-half (mx* x (mx+ gelu-one (mx-tanh inner))))
+) ;; mx-gelu-tanh
 
 ;; ============================================================
 ;; MLP (with pre-computed keys)
@@ -199,7 +205,7 @@
   (define up (qlinear weights
                       (layer-keys-mlp-up-w lk) (layer-keys-mlp-up-s lk) (layer-keys-mlp-up-b lk)
                       x cfg))
-  (define activated (mx* (mx-gelu-fast gate) up))
+  (define activated (mx* (mx-gelu-tanh gate) up))
   (qlinear weights
            (layer-keys-mlp-down-w lk) (layer-keys-mlp-down-s lk) (layer-keys-mlp-down-b lk)
            activated cfg))
@@ -216,9 +222,10 @@
 (struct kv-cache
   ([keys #:mutable]
    [values #:mutable]
-   [offset #:mutable]       ; number of valid entries in buffer
+   [offset #:mutable]       ; number of valid entries in buffer (write position)
    [capacity #:mutable]     ; allocated buffer length along seq axis
    [max-size #:mutable]     ; sliding window limit (or #f)
+   [position #:mutable]     ; total tokens seen (RoPE offset, never resets)
    ;; KV cache quantization (all #f when disabled)
    [keys-scales #:mutable]
    [keys-biases #:mutable]
@@ -235,6 +242,7 @@
               (if (string=? layer-type "sliding_attention")
                   (gemma4-config-sliding-window cfg)
                   #f)
+              0              ; position (total tokens seen)
               #f #f #f #f    ; no quantization data yet
               qbits qgs)))
 
@@ -260,6 +268,7 @@
               (kv-cache-offset cache)
               (kv-cache-capacity cache)
               (kv-cache-max-size cache)
+              (kv-cache-position cache)
               ks kb vs vb
               (kv-cache-quant-bits cache)
               (kv-cache-quant-group-size cache))))
@@ -282,6 +291,7 @@
     (set-kv-cache-values-scales! cache #f)
     (set-kv-cache-values-biases! cache #f)
     (set-kv-cache-offset! cache 0)
+    (set-kv-cache-position! cache 0)
     (set-kv-cache-capacity! cache 0)))
 
 ;; Ensure buffer can hold at least `needed` entries on seq axis
@@ -355,6 +365,7 @@
   (set-kv-cache-keys! cache new-k)
   (set-kv-cache-values! cache new-v)
   (set-kv-cache-offset! cache needed)
+  (set-kv-cache-position! cache (+ (kv-cache-position cache) new-seq-len))
 
   ;; Sliding window: rotate if exceeded
   (define max-sz (kv-cache-max-size cache))
@@ -466,15 +477,23 @@
                          (gemma4-config-num-global-kv-heads cfg)
                          (gemma4-config-num-kv-heads cfg)))
 
-  (define rope-theta (if is-sliding
-                         (gemma4-config-rope-theta-sliding cfg)
-                         (gemma4-config-rope-theta-full cfg)))
+  (define raw-rope-theta (if is-sliding
+                              (gemma4-config-rope-theta-sliding cfg)
+                              (gemma4-config-rope-theta-full cfg)))
   (define partial-factor (if is-sliding 1.0 (gemma4-config-partial-rotary-factor cfg)))
   (define rope-dims (inexact->exact (floor (* head-dim partial-factor))))
+  ;; Proportional RoPE fix: Python computes inv_freq = 1/base^(i/head_dim),
+  ;; but MLX fast.rope computes 1/base^(i/dims).  When partial_factor < 1,
+  ;; dims < head_dim, so frequencies diverge.  Using base^partial_factor
+  ;; as effective base gives: 1/(base^p)^(i/rope_dims) = 1/base^(p*i/rope_dims)
+  ;; = 1/base^(i/head_dim) since rope_dims = head_dim * p.
+  (define rope-theta (expt raw-rope-theta partial-factor))
   (define use-k-eq-v (and (gemma4-config-k-eq-v cfg) (not is-sliding)))
 
   (match-define (list B L _) (mx-shape x))
-  (define offset (kv-cache-offset cache))
+  ;; RoPE uses position (total tokens seen), not offset (buffer write pos).
+  ;; These diverge after sliding window trimming.
+  (define offset (kv-cache-position cache))
 
   ;; Q, K projections (using pre-computed keys)
   (define queries-flat (qlinear weights
@@ -498,16 +517,18 @@
     ) ;; values-raw
   )
 
-  ;; Norms — only Q and K are normalized; V has no norm weights
+  ;; Norms — Q and K use learned-weight RMSNorm; V uses scale-free RMSNorm
+  ;; (v_norm has with_scale=False in Python, i.e. no weight parameter)
   (define q-normed (rms-norm weights (layer-keys-attn-q-norm lk) queries eps))
   (define k-normed (rms-norm weights (layer-keys-attn-k-norm lk) keys-reshaped eps))
+  (define v-normed (rms-norm-no-scale values-raw eps))
 
   ;; Transpose to [B, heads, L, head_dim]
   (define q-t (mx-transpose q-normed '(0 2 1 3)))
   (define k-t (mx-transpose k-normed '(0 2 1 3)))
-  (define v-t (mx-transpose values-raw '(0 2 1 3)))
+  (define v-t (mx-transpose v-normed '(0 2 1 3)))
 
-  ;; RoPE
+  ;; RoPE (uses effective base for proportional RoPE correctness)
   (define q-roped (mx-rope q-t rope-dims #:base rope-theta #:offset offset))
   (define k-roped (mx-rope k-t rope-dims #:base rope-theta #:offset offset))
 
@@ -551,7 +572,7 @@
       [else (values #f "")])
   ) ;; attn-mask / mask-mode
 
-  (define attn-scale (expt head-dim -0.5))
+  (define attn-scale 1.0)  ;; Gemma4 uses scaling=1.0 (no 1/sqrt(d))
   (define attn-out (mx-sdpa q-roped cached-k cached-v attn-scale
                             #:mask attn-mask
                             #:mask-mode mask-mode))
@@ -861,7 +882,19 @@
        (mx-argmax squeezed #:axis 0)]
     ) ;; token-id
   )
-  (mx-eval! token-id)
+  ;; Eval token-id AND all KV cache arrays.  mx-eval! evaluates the
+  ;; entire pending graph, so KV caches *should* already be materialized
+  ;; as dependencies of token-id.  But explicitly including them guards
+  ;; against corner cases where MLX's lazy evaluator might defer their
+  ;; materialization, which would leave them as dangling lazy refs after
+  ;; arena-sweep! frees their inputs.
+  (define kv-eval-list
+    (for*/list ([cache (in-vector kv-caches)]
+                #:when (kv-cache-keys cache)
+                [arr (in-list (list (kv-cache-keys cache)
+                                   (kv-cache-values cache)))])
+      arr))
+  (apply mx-eval! token-id kv-eval-list)
   ;; Pin the token-id so arena-sweep! doesn't free it before mx-item-int
   (mx-pin! token-id)
   (arena-sweep!)
@@ -901,11 +934,12 @@
   (define n-kv-heads (if (and (not is-sliding) (gemma4-config-k-eq-v cfg))
                          (gemma4-config-num-global-kv-heads cfg)
                          (gemma4-config-num-kv-heads cfg)))
-  (define rope-theta (if is-sliding
-                         (gemma4-config-rope-theta-sliding cfg)
-                         (gemma4-config-rope-theta-full cfg)))
+  (define raw-rope-theta (if is-sliding
+                              (gemma4-config-rope-theta-sliding cfg)
+                              (gemma4-config-rope-theta-full cfg)))
   (define partial-factor (if is-sliding 1.0 (gemma4-config-partial-rotary-factor cfg)))
   (define rope-dims (inexact->exact (floor (* head-dim partial-factor))))
+  (define rope-theta (expt raw-rope-theta partial-factor))  ;; proportional RoPE fix
   (define use-k-eq-v (and (gemma4-config-k-eq-v cfg) (not is-sliding)))
 
   ;; Q, K, V projections
@@ -927,14 +961,15 @@
     ) ;; values-raw
   )
 
-  ;; Norms — only Q and K are normalized; V has no norm weights
+  ;; Norms — Q and K use learned-weight RMSNorm; V uses scale-free RMSNorm
   (define q-normed (rms-norm weights (layer-keys-attn-q-norm lk) queries eps))
   (define k-normed (rms-norm weights (layer-keys-attn-k-norm lk) keys-reshaped eps))
+  (define v-normed (rms-norm-no-scale values-raw eps))
 
   ;; Transpose to [B, heads, L, head_dim]
   (define q-t (mx-transpose q-normed '(0 2 1 3)))
   (define k-t (mx-transpose k-normed '(0 2 1 3)))
-  (define v-t (mx-transpose values-raw '(0 2 1 3)))
+  (define v-t (mx-transpose v-normed '(0 2 1 3)))
 
   ;; RoPE with dynamic offset (array-based, not baked in during trace)
   (define q-roped (mx-rope-dynamic q-t rope-dims #:base rope-theta #:offset offset-arr))
@@ -945,7 +980,7 @@
   (define new-v (mx-concatenate (list cached-v v-t) 2))
 
   ;; SDPA — "causal" mode: query at last position attends to all keys
-  (define attn-scale (expt head-dim -0.5))
+  (define attn-scale 1.0)  ;; Gemma4 uses scaling=1.0 (no 1/sqrt(d))
   (define attn-out (mx-sdpa q-roped new-k new-v attn-scale #:mask-mode "causal"))
 
   ;; Reshape back and output projection
@@ -1118,10 +1153,10 @@
 
   (define num-layers (gemma4-config-num-hidden-layers cfg))
 
-  ;; Offset = current cache length
-  (define offset (kv-cache-offset (vector-ref kv-caches 0)))
+  ;; Offset for RoPE = total tokens seen (position), not buffer write pos
+  (define offset (kv-cache-position (vector-ref kv-caches 0)))
   (define offset-arr (mx-from-int offset))
-  (define new-offset (+ offset 1))
+  (define new-offset-buf (+ (kv-cache-offset (vector-ref kv-caches 0)) 1))
 
   ;; Pack input: [token_id, offset, k0, v0, ..., k59, v59]
   (define token-arr (mx-array token-ids (list (length token-ids)) #:dtype 'int32))
@@ -1138,16 +1173,18 @@
   (define result-vec (mx-closure-apply *compiled-decode* input-vec))
 
   ;; Unpack output — OPT 9: skip mx-shape, use known new-offset
+  (define new-position (+ offset 1))
   (define next-token-arr (mx-vector-array-get result-vec 0))
   (for ([i (in-range num-layers)])
     (define cache (vector-ref kv-caches i))
     (set-kv-cache-keys! cache (mx-vector-array-get result-vec (+ 1 (* 2 i))))
     (set-kv-cache-values! cache (mx-vector-array-get result-vec (+ 2 (* 2 i))))
-    (set-kv-cache-offset! cache new-offset))
+    (set-kv-cache-offset! cache new-offset-buf)
+    (set-kv-cache-position! cache new-position))
 
-  ;; Sliding window trimming (only when offset exceeds window size)
-  (when (and *sliding-window-size* (> new-offset *sliding-window-size*))
-    (define start (- new-offset *sliding-window-size*))
+  ;; Sliding window trimming (only when buffer offset exceeds window size)
+  (when (and *sliding-window-size* (> new-offset-buf *sliding-window-size*))
+    (define start (- new-offset-buf *sliding-window-size*))
     (for ([i (in-list *sliding-layer-indices*)])
       (define cache (vector-ref kv-caches i))
       (define k (kv-cache-keys cache))
@@ -1156,9 +1193,9 @@
       (define nh (list-ref k-shape 1))
       (define hd (list-ref k-shape 3))
       (set-kv-cache-keys! cache
-        (mx-slice k (list 0 0 start 0) (list B nh new-offset hd)))
+        (mx-slice k (list 0 0 start 0) (list B nh new-offset-buf hd)))
       (set-kv-cache-values! cache
-        (mx-slice (kv-cache-values cache) (list 0 0 start 0) (list B nh new-offset hd)))
+        (mx-slice (kv-cache-values cache) (list 0 0 start 0) (list B nh new-offset-buf hd)))
       (set-kv-cache-offset! cache *sliding-window-size*)))
 
   ;; Clean up vectors
