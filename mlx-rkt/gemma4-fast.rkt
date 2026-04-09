@@ -60,6 +60,7 @@
    k-eq-v
    num-kv-shared-layers
    embed-scale
+   query-pre-attn-scalar  ; 1/sqrt(this) scales Q·K^T before softmax
    group-size
    bits
    quant-mode)
@@ -93,6 +94,7 @@
    (hash-ref tc 'attention_k_eq_v #f)
    (hash-ref tc 'num_kv_shared_layers 0)
    (sqrt hidden-size)
+   (hash-ref tc 'query_pre_attn_scalar (hash-ref tc 'head_dim))
    (hash-ref qc 'group_size)
    (hash-ref qc 'bits)
    (hash-ref qc 'mode "affine")))
@@ -494,15 +496,14 @@
                   x cfg)
          (list B L n-kv-heads head-dim))))
 
-  ;; Norms
+  ;; Norms — only Q and K are normalized; V has no norm weights
   (define q-normed (rms-norm weights (layer-keys-attn-q-norm lk) queries eps))
   (define k-normed (rms-norm weights (layer-keys-attn-k-norm lk) keys-reshaped eps))
-  (define v-normed (rms-norm-no-scale values-raw eps))
 
   ;; Transpose to [B, heads, L, head_dim]
   (define q-t (mx-transpose q-normed '(0 2 1 3)))
   (define k-t (mx-transpose k-normed '(0 2 1 3)))
-  (define v-t (mx-transpose v-normed '(0 2 1 3)))
+  (define v-t (mx-transpose values-raw '(0 2 1 3)))
 
   ;; RoPE
   (define q-roped (mx-rope q-t rope-dims #:base rope-theta #:offset offset))
@@ -542,7 +543,8 @@
            (values mask "array"))]
       [else (values #f "")]))
 
-  (define attn-out (mx-sdpa q-roped cached-k cached-v 1.0
+  (define attn-scale (expt head-dim -0.5))
+  (define attn-out (mx-sdpa q-roped cached-k cached-v attn-scale
                             #:mask attn-mask
                             #:mask-mode mask-mode))
 
@@ -901,15 +903,14 @@
                              (layer-keys-attn-v-proj-b lk) x cfg)
                     (list 1 1 n-kv-heads head-dim))))
 
-  ;; Norms
+  ;; Norms — only Q and K are normalized; V has no norm weights
   (define q-normed (rms-norm weights (layer-keys-attn-q-norm lk) queries eps))
   (define k-normed (rms-norm weights (layer-keys-attn-k-norm lk) keys-reshaped eps))
-  (define v-normed (rms-norm-no-scale values-raw eps))
 
   ;; Transpose to [B, heads, L, head_dim]
   (define q-t (mx-transpose q-normed '(0 2 1 3)))
   (define k-t (mx-transpose k-normed '(0 2 1 3)))
-  (define v-t (mx-transpose v-normed '(0 2 1 3)))
+  (define v-t (mx-transpose values-raw '(0 2 1 3)))
 
   ;; RoPE with dynamic offset (array-based, not baked in during trace)
   (define q-roped (mx-rope-dynamic q-t rope-dims #:base rope-theta #:offset offset-arr))
@@ -920,7 +921,8 @@
   (define new-v (mx-concatenate (list cached-v v-t) 2))
 
   ;; SDPA — "causal" mode: query at last position attends to all keys
-  (define attn-out (mx-sdpa q-roped new-k new-v 1.0 #:mask-mode "causal"))
+  (define attn-scale (expt head-dim -0.5))
+  (define attn-out (mx-sdpa q-roped new-k new-v attn-scale #:mask-mode "causal"))
 
   ;; Reshape back and output projection
   (define attn-flat (mx-reshape (mx-transpose attn-out '(0 2 1 3))
