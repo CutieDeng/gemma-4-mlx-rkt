@@ -32,7 +32,9 @@
          gemma4-config-quant-mode
          ;; KV cache accessors
          kv-cache-keys kv-cache-values kv-cache-offset
-         set-kv-cache-keys! set-kv-cache-values! set-kv-cache-offset!)
+         set-kv-cache-keys! set-kv-cache-values! set-kv-cache-offset!
+         clone-kv-caches
+        free-kv-caches!)
 
 ;; ============================================================
 ;; Config (identical to gemma4.rkt)
@@ -214,16 +216,71 @@
    [values #:mutable]
    [offset #:mutable]       ; number of valid entries in buffer
    [capacity #:mutable]     ; allocated buffer length along seq axis
-   [max-size #:mutable])    ; sliding window limit (or #f)
+   [max-size #:mutable]     ; sliding window limit (or #f)
+   ;; KV cache quantization (all #f when disabled)
+   [keys-scales #:mutable]
+   [keys-biases #:mutable]
+   [values-scales #:mutable]
+   [values-biases #:mutable]
+   [quant-bits #:mutable]       ; #f or int (e.g. 8)
+   [quant-group-size #:mutable]) ; int (e.g. 64)
   #:transparent)
 
-(define (make-kv-cache cfg)
+(define (make-kv-cache cfg #:kv-quant-bits [qbits #f] #:kv-quant-group-size [qgs 64])
   (for/vector ([i (in-range (gemma4-config-num-hidden-layers cfg))])
     (define layer-type (vector-ref (gemma4-config-layer-types cfg) i))
     (kv-cache #f #f 0 0
               (if (string=? layer-type "sliding_attention")
                   (gemma4-config-sliding-window cfg)
-                  #f))))
+                  #f)
+              #f #f #f #f    ; no quantization data yet
+              qbits qgs)))
+
+;; Clone KV caches — shallow copy of struct fields.
+;; Safe because mx-slice-update returns a NEW array; the snapshot's pointers
+;; remain valid even after the clone's caches are mutated.
+;;
+;; All referenced arrays are pinned so arena-sweep! won't free them.  The
+;; caller owns the returned vector and is responsible for un-pinning +
+;; freeing when it's no longer needed (e.g., via free-kv-caches!).
+(define (clone-kv-caches kv-caches)
+  (for/vector ([cache (in-vector kv-caches)])
+    (define k (kv-cache-keys cache))
+    (define v (kv-cache-values cache))
+    (define ks (kv-cache-keys-scales cache))
+    (define kb (kv-cache-keys-biases cache))
+    (define vs (kv-cache-values-scales cache))
+    (define vb (kv-cache-values-biases cache))
+    (mx-pin! k) (mx-pin! v)
+    (when ks (mx-pin! ks)) (when kb (mx-pin! kb))
+    (when vs (mx-pin! vs)) (when vb (mx-pin! vb))
+    (kv-cache k v
+              (kv-cache-offset cache)
+              (kv-cache-capacity cache)
+              (kv-cache-max-size cache)
+              ks kb vs vb
+              (kv-cache-quant-bits cache)
+              (kv-cache-quant-group-size cache))))
+
+;; Explicitly unpin and free every MLX array held by a KV cache vector.
+;; Call this when a request is finished (or a system-prompt cache entry
+;; is evicted) — otherwise the pinned buffers leak indefinitely.
+(define (free-kv-caches! kv-caches)
+  (for ([cache (in-vector kv-caches)])
+    (mx-release! (kv-cache-keys cache))
+    (mx-release! (kv-cache-values cache))
+    (mx-release! (kv-cache-keys-scales cache))
+    (mx-release! (kv-cache-keys-biases cache))
+    (mx-release! (kv-cache-values-scales cache))
+    (mx-release! (kv-cache-values-biases cache))
+    (set-kv-cache-keys! cache #f)
+    (set-kv-cache-values! cache #f)
+    (set-kv-cache-keys-scales! cache #f)
+    (set-kv-cache-keys-biases! cache #f)
+    (set-kv-cache-values-scales! cache #f)
+    (set-kv-cache-values-biases! cache #f)
+    (set-kv-cache-offset! cache 0)
+    (set-kv-cache-capacity! cache 0)))
 
 ;; Ensure buffer can hold at least `needed` entries on seq axis
 (define (cache-ensure-capacity! cache needed B n-heads head-dim dtype)
@@ -234,21 +291,30 @@
     (define new-buf-v (mx-zeros (list B n-heads new-cap head-dim) #:dtype dtype))
     (define old-off (kv-cache-offset cache))
     ;; Copy existing data if any
-    (when (and (kv-cache-keys cache) (> old-off 0))
+    (define old-buf-k (kv-cache-keys cache))
+    (define old-buf-v (kv-cache-values cache))
+    (when (and old-buf-k (> old-off 0))
       (set! new-buf-k
         (mx-slice-update new-buf-k
-                         (mx-slice (kv-cache-keys cache)
+                         (mx-slice old-buf-k
                                    (list 0 0 0 0)
                                    (list B n-heads old-off head-dim))
                          (list 0 0 0 0)
                          (list B n-heads old-off head-dim)))
       (set! new-buf-v
         (mx-slice-update new-buf-v
-                         (mx-slice (kv-cache-values cache)
+                         (mx-slice old-buf-v
                                    (list 0 0 0 0)
                                    (list B n-heads old-off head-dim))
                          (list 0 0 0 0)
                          (list B n-heads old-off head-dim))))
+    ;; Old buffers were pinned (KV cache persists across steps).  Unpin
+    ;; so arena-sweep! reclaims them after mx-eval! materializes the
+    ;; slice-update copies.  Pin the new buffers to keep them alive.
+    (when old-buf-k (mx-unpin! old-buf-k))
+    (when old-buf-v (mx-unpin! old-buf-v))
+    (mx-pin! new-buf-k)
+    (mx-pin! new-buf-v)
     (set-kv-cache-keys! cache new-buf-k)
     (set-kv-cache-values! cache new-buf-v)
     (set-kv-cache-capacity! cache new-cap)))
@@ -269,15 +335,23 @@
   ;; Ensure we have enough capacity
   (cache-ensure-capacity! cache needed B n-heads head-dim dtype)
 
-  ;; Write into buffer at [offset : offset+new-seq-len] along axis 2
-  (set-kv-cache-keys! cache
-    (mx-slice-update (kv-cache-keys cache) new-keys
-                     (list 0 0 offset 0)
-                     (list B n-heads needed head-dim)))
-  (set-kv-cache-values! cache
-    (mx-slice-update (kv-cache-values cache) new-values
-                     (list 0 0 offset 0)
-                     (list B n-heads needed head-dim)))
+  ;; Write into buffer at [offset : offset+new-seq-len] along axis 2.
+  ;; Arena-managed: unpin the old buffer so it's reclaimed on sweep,
+  ;; pin the new buffer produced by slice-update.
+  (define old-k (kv-cache-keys cache))
+  (define old-v (kv-cache-values cache))
+  (define new-k (mx-slice-update old-k new-keys
+                                 (list 0 0 offset 0)
+                                 (list B n-heads needed head-dim)))
+  (define new-v (mx-slice-update old-v new-values
+                                 (list 0 0 offset 0)
+                                 (list B n-heads needed head-dim)))
+  (when old-k (mx-unpin! old-k))
+  (when old-v (mx-unpin! old-v))
+  (mx-pin! new-k)
+  (mx-pin! new-v)
+  (set-kv-cache-keys! cache new-k)
+  (set-kv-cache-values! cache new-v)
   (set-kv-cache-offset! cache needed)
 
   ;; Sliding window: rotate if exceeded
@@ -292,15 +366,86 @@
                                 (list 0 0 start 0)
                                 (list B n-heads needed head-dim)))
     ;; Write trimmed data back to the beginning of the buffer
-    (set-kv-cache-keys! cache
-      (mx-slice-update (kv-cache-keys cache) trimmed-k
-                       (list 0 0 0 0)
-                       (list B n-heads max-sz head-dim)))
-    (set-kv-cache-values! cache
-      (mx-slice-update (kv-cache-values cache) trimmed-v
-                       (list 0 0 0 0)
-                       (list B n-heads max-sz head-dim)))
+    (define pre-rot-k (kv-cache-keys cache))
+    (define pre-rot-v (kv-cache-values cache))
+    (define rot-k (mx-slice-update pre-rot-k trimmed-k
+                                   (list 0 0 0 0)
+                                   (list B n-heads max-sz head-dim)))
+    (define rot-v (mx-slice-update pre-rot-v trimmed-v
+                                   (list 0 0 0 0)
+                                   (list B n-heads max-sz head-dim)))
+    (mx-unpin! pre-rot-k)
+    (mx-unpin! pre-rot-v)
+    (mx-pin! rot-k)
+    (mx-pin! rot-v)
+    (set-kv-cache-keys! cache rot-k)
+    (set-kv-cache-values! cache rot-v)
     (set-kv-cache-offset! cache max-sz)))
+
+;; ============================================================
+;; KV cache quantization helpers
+;; ============================================================
+
+;; Restore bf16 keys/values from quantized state.
+;; Must be called BEFORE cache-update! so slice-update operates on bf16.
+(define (cache-dequantize! cache)
+  (define bits (kv-cache-quant-bits cache))
+  (define gs (kv-cache-quant-group-size cache))
+  (when (kv-cache-keys-scales cache)  ; only if actually quantized
+    (define old-k   (kv-cache-keys cache))
+    (define old-v   (kv-cache-values cache))
+    (define old-ks  (kv-cache-keys-scales cache))
+    (define old-kb  (kv-cache-keys-biases cache))
+    (define old-vs  (kv-cache-values-scales cache))
+    (define old-vb  (kv-cache-values-biases cache))
+    (define deq-k (mx-dequantize old-k old-ks old-kb
+                                 #:group-size gs #:bits bits))
+    (define deq-v (mx-dequantize old-v old-vs old-vb
+                                 #:group-size gs #:bits bits))
+    (mx-unpin! old-k)  (mx-unpin! old-v)
+    (mx-unpin! old-ks) (mx-unpin! old-kb)
+    (mx-unpin! old-vs) (mx-unpin! old-vb)
+    (mx-pin! deq-k) (mx-pin! deq-v)
+    (set-kv-cache-keys! cache deq-k)
+    (set-kv-cache-values! cache deq-v)
+    ;; Clear quantization arrays
+    (set-kv-cache-keys-scales! cache #f)
+    (set-kv-cache-keys-biases! cache #f)
+    (set-kv-cache-values-scales! cache #f)
+    (set-kv-cache-values-biases! cache #f)))
+
+;; Quantize the bf16 keys/values in-place for memory savings.
+;; Called AFTER SDPA has read the bf16 data.
+(define (cache-quantize! cache)
+  (define bits (kv-cache-quant-bits cache))
+  (define gs (kv-cache-quant-group-size cache))
+  (define off (kv-cache-offset cache))
+  (when (and bits (> off 0) (kv-cache-keys cache))
+    ;; Only quantize the valid portion [0:offset]
+    (define k-shape (mx-shape (kv-cache-keys cache)))
+    (define B (list-ref k-shape 0))
+    (define nh (list-ref k-shape 1))
+    (define hd (list-ref k-shape 3))
+    (define valid-k (mx-slice (kv-cache-keys cache)
+                              (list 0 0 0 0) (list B nh off hd)))
+    (define valid-v (mx-slice (kv-cache-values cache)
+                              (list 0 0 0 0) (list B nh off hd)))
+    (define-values (kq ks kb) (mx-quantize valid-k #:group-size gs #:bits bits))
+    (define-values (vq vs vb) (mx-quantize valid-v #:group-size gs #:bits bits))
+    ;; Replace pinned bf16 buffers with quantized triples
+    (mx-unpin! (kv-cache-keys cache))
+    (mx-unpin! (kv-cache-values cache))
+    (mx-pin! kq) (mx-pin! ks) (mx-pin! kb)
+    (mx-pin! vq) (mx-pin! vs) (mx-pin! vb)
+    (set-kv-cache-keys! cache kq)
+    (set-kv-cache-keys-scales! cache ks)
+    (set-kv-cache-keys-biases! cache kb)
+    (set-kv-cache-values! cache vq)
+    (set-kv-cache-values-scales! cache vs)
+    (set-kv-cache-values-biases! cache vb)
+    ;; Reset capacity — after dequantize, cache-ensure-capacity! will
+    ;; reallocate a fresh bf16 buffer (capacity no longer matches)
+    (set-kv-cache-capacity! cache 0)))
 
 ;; ============================================================
 ;; Attention (with OPT 1: causal mask-mode for decode)
@@ -363,6 +508,10 @@
   (define q-roped (mx-rope q-t rope-dims #:base rope-theta #:offset offset))
   (define k-roped (mx-rope k-t rope-dims #:base rope-theta #:offset offset))
 
+  ;; KV cache quantization: restore bf16 before cache-update!
+  (when (kv-cache-quant-bits cache)
+    (cache-dequantize! cache))
+
   ;; Update cache (slice-update into pre-allocated buffer)
   (cache-update! cache k-roped v-t)
   ;; Read only the valid portion [0:offset] from the buffer
@@ -396,6 +545,10 @@
   (define attn-out (mx-sdpa q-roped cached-k cached-v 1.0
                             #:mask attn-mask
                             #:mask-mode mask-mode))
+
+  ;; KV cache quantization: compress after SDPA has read the bf16 data
+  (when (kv-cache-quant-bits cache)
+    (cache-quantize! cache))
 
   ;; Reshape back
   (define attn-transposed (mx-transpose attn-out '(0 2 1 3)))
@@ -561,9 +714,7 @@
       (define mask (if is-full global-mask sliding-mask))
       (define cache-i (vector-ref kv-caches i))
       (define lk (vector-ref *layer-keys* i))
-      (when (and (= (modulo i 10) 0) (> seq-len 1))
-        (fprintf (current-error-port) "  layer ~a/~a...\n" i (gemma4-config-num-hidden-layers cfg))
-        (flush-output (current-error-port)))
+      ;; Layer progress logging disabled — too noisy with chunked prefill
       (decoder-layer-forward weights lk h mask is-decode cache-i cfg i)))
 
   ;; Final norm
@@ -660,18 +811,16 @@
 ;; Generate one token (greedy)
 ;; ============================================================
 
-;; GC counter — drain will executor periodically to control peak memory
-(define gc-counter 0)
-(define gc-interval 5)  ; collect every N tokens
-
 (define (gemma4-generate-step weights cfg token-ids kv-caches
                               #:vision-embeds [vision-embeds #f]
                               #:image-token-id [image-token-id 258880]
                               #:temperature [temperature 0.0])
-  ;; Periodic minor GC to flush will-executor and free MLX arrays
-  (set! gc-counter (add1 gc-counter))
-  (when (= (modulo gc-counter gc-interval) 0)
-    (collect-garbage 'minor))
+  ;; Manual memory management: open an arena around the forward pass.
+  ;; All MLX arrays allocated during the forward are recorded in the
+  ;; arena; pinned arrays (weights, live KV cache buffers) are exempt.
+  ;; After mx-eval! materializes the graph, arena-sweep! frees every
+  ;; non-pinned intermediate in one pass — no GC dependency.
+  (arena-begin!)
   (define logits (gemma4-forward weights cfg token-ids kv-caches
                                  #:vision-embeds vision-embeds
                                  #:image-token-id image-token-id))
@@ -690,7 +839,13 @@
         ;; Greedy: argmax
         (mx-argmax squeezed #:axis 0)))
   (mx-eval! token-id)
-  (mx-item-int token-id))
+  ;; Pin the token-id so arena-sweep! doesn't free it before mx-item-int
+  (mx-pin! token-id)
+  (arena-sweep!)
+  (define result (mx-item-int token-id))
+  (mx-unpin! token-id)
+  (mx-free! token-id)
+  result)
 
 ;; ============================================================
 ;; OPT 6: Compiled decode step (mx.compile)

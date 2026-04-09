@@ -513,6 +513,20 @@
         _mlx-handle -> _int)
   #:c-id mlx_dequantize)
 
+;; int mlx_quantize(mlx_vector_array* res, mlx_array w,
+;;     mlx_optional_int group_size, mlx_optional_int bits, const char* mode,
+;;     mlx_array global_scale, mlx_stream s)
+(define-mlx mlx_quantize*
+  (_fun _pointer             ; res (mlx_vector_array handle — written by callee)
+        _mlx-handle          ; w
+        _mlx-optional-int    ; group_size
+        _mlx-optional-int    ; bits
+        _string              ; mode
+        _mlx-handle          ; global_scale (may be null)
+        _mlx-handle          ; stream
+        -> _int)
+  #:c-id mlx_quantize)
+
 ;; ============================================================
 ;; Fast ops
 ;; ============================================================

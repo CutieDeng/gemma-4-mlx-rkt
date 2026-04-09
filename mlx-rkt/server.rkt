@@ -50,6 +50,14 @@
   ) ;; when
 ) ;; dbg
 
+;; Always-on warning log to stderr (no --debug needed)
+(define (log-warning fmt . args)
+  (define msg (apply format fmt args))
+  (fprintf (current-error-port) "[WARN ~a] ~a\n"
+           (~r (current-inexact-milliseconds) #:precision 0) msg)
+  (flush-output (current-error-port))
+) ;; log-warning
+
 (define (init-debug!)
   (define path "/tmp/mlx-rkt-debug.log")
   (set! *debug-port* (open-output-file path #:exists 'replace))
@@ -69,6 +77,19 @@
 
 ;; Mutex for sequential inference (single model, no batching)
 (define inference-lock (make-semaphore 1))
+
+;; System prompt KV cache — skip redundant prefill for repeated system prompts.
+;; Key: system prompt text (string), Value: cloned kv-caches vector + token count.
+(define *system-prompt-cache* (make-hash))  ; string -> (cons kv-caches system-token-count)
+(define *max-system-caches* 3)
+
+;; KV cache quantization config (set via --kv-quant-bits CLI flag)
+(define *kv-quant-bits* #f)   ; #f = disabled, 8 = int8
+(define *kv-quant-gs* 64)     ; group size for quantization
+
+;; Memory budget (MB) — abort cleanly before the OS OOM-kills us.
+;; Set to 80% of system RAM by default; override with --max-memory.
+(define *max-memory-mb* 50000)
 
 ;; Request-based cancellation: when a new streaming request arrives,
 ;; we set the previous cancel-box to #t.  The gen thread checks this
@@ -130,6 +151,14 @@
   (flush-output out)
 ) ;; sse-done
 
+;; SSE comment — ignored by clients but keeps the connection alive
+;; and resets the watchdog timer (triggers a write-bytes in the forwarder).
+(define (sse-keepalive out)
+  (when (and out (not (port-closed? out)))
+    (write-bytes #": keepalive\n\n" out)
+    (flush-output out))
+) ;; sse-keepalive
+
 ;; ============================================================
 ;; Unique ID generation
 ;; ============================================================
@@ -179,11 +208,57 @@
 ) ;; make-completion-response
 
 ;; ============================================================
+;; Chunked prefill — caps activation memory for long prompts
+;; ============================================================
+
+(define PREFILL-CHUNK 256)
+
+(define (chunk-list lst n)
+  (cond [(null? lst) '()]
+        [(<= (length lst) n) (list lst)]
+        [else (cons (take lst n) (chunk-list (drop lst n) n))]))
+
+;; Prefill token-ids in chunks of PREFILL-CHUNK tokens.
+;; Returns the predicted first token.  KV cache accumulates across chunks.
+;; stream-out: if provided, send keepalives between chunks.
+(define (chunked-prefill token-ids kv-caches temp
+                         #:stream-out [stream-out #f]
+                         #:label [label "prefill"])
+  (define chunks (chunk-list token-ids PREFILL-CHUNK))
+  (define total (length token-ids))
+  (let loop ([cs chunks] [last-pred 0] [done 0])
+    (cond
+      [(null? cs) last-pred]
+      [else
+       ;; Memory check between chunks
+       (when (> done 0)
+         (define active (mx-active-memory-mb))
+         (when (> active *max-memory-mb*)
+           (fprintf (current-error-port)
+                    "[ABORT ~a] mem=~a MB > budget ~a MB after ~a/~a tokens\n"
+                    label (~r active #:precision 0) *max-memory-mb* done total)
+           (error 'chunked-prefill "memory budget exceeded")))
+       ;; Send keepalive between chunks to prevent watchdog timeout
+       (when (and stream-out (> done 0) (zero? (modulo done (* PREFILL-CHUNK 4))))
+         (sse-keepalive stream-out))
+       (define pred
+         (gemma4-generate-step *weights* *cfg* (car cs) kv-caches
+                               #:temperature temp))
+       ;; Forward-pass intermediates are freed by arena-sweep! inside
+       ;; gemma4-generate-step, but MLX retains the released buffers
+       ;; in its internal allocator pool.  Drain the pool between
+       ;; chunks so process RSS tracks actual live memory instead of
+       ;; the prefill peak.
+       (mx-clear-cache!)
+       (loop (cdr cs) pred (+ done (length (car cs))))])))
+
+;; ============================================================
 ;; Generate text (core logic)
 ;; ============================================================
 
 (define (generate-completion messages max-tokens temperature stream-out
-                             #:cancel-box [cancel-box #f])
+                             #:cancel-box [cancel-box #f]
+                             #:prefill-done-box [prefill-done-box #f])
   ;; Ensure temperature is a float (JSON may send integer 1 instead of 1.0)
   (define temp (exact->inexact temperature))
   (dbg "=== generate-completion start === stream-out=~a max-tokens=~a temperature=~a"
@@ -193,28 +268,123 @@
        max-tokens
        temp)
 
-  ;; Build prompt from messages
-  (define chat-pairs
-    (for/list ([m (in-list messages)])
+  ;; Split messages into system + non-system
+  (define system-msg
+    (findf (λ (m) (equal? (hash-ref m 'role "") "system")) messages))
+  (define system-text
+    (and system-msg (hash-ref system-msg 'content "")))
+  (define non-system-msgs
+    (filter (λ (m) (not (equal? (hash-ref m 'role "") "system"))) messages))
+
+  ;; Build user-suffix pairs (everything except system prompt)
+  (define suffix-pairs
+    (for/list ([m (in-list non-system-msgs)])
       (cons (hash-ref m 'role "user")
             (hash-ref m 'content ""))))
-  (define-values (prompt-text token-ids)
-    (format-chat-prompt *tok* chat-pairs))
-  (dbg "prompt tokens=~a" (length token-ids))
 
-  ;; Create fresh KV cache per request
-  (define kv-caches (make-kv-cache *cfg*))
+  ;; Tokenize user suffix: <|role>user\nCONTENT<turn|>\n...<|role>model\n
+  (define suffix-parts
+    (for/list ([p (in-list suffix-pairs)])
+      (format "<|role>~a\n~a<turn|>\n" (car p) (cdr p))))
+  (define suffix-text (string-append (apply string-append suffix-parts) "<|role>model\n"))
+  (define suffix-ids (tokenize *tok* suffix-text #:add-special #f))
 
-  ;; Prefill
+  ;; Send SSE keepalive before prefill — prevents watchdog from
+  ;; killing the connection during long prefills (8K+ tokens).
+  (sse-keepalive stream-out)
+
   (define t0 (current-inexact-milliseconds))
-  (define first-token
-    (gemma4-generate-step *weights* *cfg* token-ids kv-caches
-                          #:temperature temp))
+  ;; KV cache is allocated inside the cond below; keep a mutable handle
+  ;; so an exception during prefill can still free its pinned buffers.
+  (define kv-box (box #f))
+  (define-values (kv-caches first-token token-ids sys-cache-hit?)
+    (with-handlers ([exn:fail?
+                     (λ (e)
+                       (when (unbox kv-box)
+                         (free-kv-caches! (unbox kv-box))
+                         (set-box! kv-box #f))
+                       (raise e))])
+      (cond
+        ;; Case 1: system prompt exists and is cached
+        [(and system-text (hash-has-key? *system-prompt-cache* system-text))
+         (define cached (hash-ref *system-prompt-cache* system-text))
+         (define cached-kv (car cached))
+         (define sys-tok-count (cdr cached))
+         (define kv (clone-kv-caches cached-kv))
+         (set-box! kv-box kv)
+         (dbg "system prompt cache HIT (~a cached tokens), prefilling ~a suffix tokens"
+              sys-tok-count (length suffix-ids))
+         ;; Prefill only user suffix
+         (define ft
+           (chunked-prefill suffix-ids kv temp
+                            #:stream-out stream-out #:label "suffix(cached)"))
+         (define all-ids (append (make-list sys-tok-count 0) suffix-ids))
+         (values kv ft all-ids #t)]
+
+        ;; Case 2: system prompt exists but not cached — two-phase prefill
+        [system-text
+         (define sys-fmt (format "<|role>system\n~a<turn|>\n" system-text))
+         (define sys-ids
+           (cons (tokenizer-bos-id *tok*)
+                 (tokenize *tok* sys-fmt #:add-special #f)))
+         (dbg "system prompt cache MISS — prefilling ~a sys + ~a suffix tokens"
+              (length sys-ids) (length suffix-ids))
+         ;; Phase 1: prefill system prompt
+         (define kv (make-kv-cache *cfg* #:kv-quant-bits *kv-quant-bits*
+                                         #:kv-quant-group-size *kv-quant-gs*))
+         (set-box! kv-box kv)
+         (chunked-prefill sys-ids kv temp
+                          #:stream-out stream-out #:label "sys-prompt")
+         ;; Snapshot for future reuse.  Evict old entries first.
+         (when (>= (hash-count *system-prompt-cache*) *max-system-caches*)
+           (for ([(k v) (in-hash *system-prompt-cache*)])
+             (free-kv-caches! (car v)))
+           (hash-clear! *system-prompt-cache*))
+         (hash-set! *system-prompt-cache* system-text
+                    (cons (clone-kv-caches kv) (length sys-ids)))
+         (dbg "system prompt cached (~a tokens, mem=~aMB)"
+              (length sys-ids) (~r (mx-active-memory-mb) #:precision 0))
+         ;; Phase 2: prefill user suffix
+         (define ft
+           (chunked-prefill suffix-ids kv temp
+                            #:stream-out stream-out #:label "suffix(new)"))
+         (define all-ids (append sys-ids suffix-ids))
+         (values kv ft all-ids #f)]
+
+        ;; Case 3: no system prompt — full prefill as before
+        [else
+         (define chat-pairs
+           (for/list ([m (in-list messages)])
+             (cons (hash-ref m 'role "user")
+                   (hash-ref m 'content ""))))
+         (define-values (prompt-text all-ids)
+           (format-chat-prompt *tok* chat-pairs))
+         (dbg "no system prompt — full prefill ~a tokens" (length all-ids))
+         (sse-keepalive stream-out)
+         (define kv (make-kv-cache *cfg* #:kv-quant-bits *kv-quant-bits*
+                                         #:kv-quant-group-size *kv-quant-gs*))
+         (set-box! kv-box kv)
+         (define ft
+           (chunked-prefill all-ids kv temp
+                            #:stream-out stream-out #:label "full-prefill"))
+         (values kv ft all-ids #f)])))
+
   (define t1 (current-inexact-milliseconds))
   (define prompt-tps
     (/ (* (length token-ids) 1000.0) (max 1.0 (- t1 t0))))
-  (dbg "prefill done: first-token=~a (~a ms)"
-       first-token (~r (- t1 t0) #:precision 0))
+  (dbg "arena after prefill: ~a" (arena-stats))
+  (fprintf (current-error-port) "prefill: ~a tok in ~a ms (~a tok/s) mem=~aMB~a\n"
+           (length token-ids)
+           (~r (- t1 t0) #:precision 0)
+           (~r prompt-tps #:precision 1)
+           (~r (mx-active-memory-mb) #:precision 0)
+           (if sys-cache-hit? " [sys-cache]" ""))
+  (dbg "prefill done: first-token=~a (~a ms) cache-hit=~a"
+       first-token (~r (- t1 t0) #:precision 0) sys-cache-hit?)
+
+  ;; Signal watchdog: prefill complete → switch to tight decode timeout
+  (when prefill-done-box
+    (set-box! prefill-done-box #t))
 
   ;; Stop-token IDs
   (define eos-id (tokenizer-eos-id *tok*))
@@ -299,10 +469,37 @@
         (set! client-disconnected? #t)
       ) ;; when — cancel check
 
+      ;; Memory budget check + periodic pool drain.  Forward-pass
+      ;; intermediates and replaced KV cache arrays are freed by
+      ;; arena-sweep! each step, but MLX caches the released buffers;
+      ;; a periodic mx-clear-cache! keeps RSS bounded.
+      (when (and (not client-disconnected?)
+                 (zero? (modulo count 64)))
+        (mx-clear-cache!)
+        (define active (mx-active-memory-mb))
+        (when (> active *max-memory-mb*)
+          (fprintf (current-error-port)
+                   "[ABORT] memory ~a MB exceeds budget ~a MB at token ~a\n"
+                   (~r active #:precision 0) *max-memory-mb* count)
+          (set! client-disconnected? #t))
+      ) ;; when — memory check
+
       (cond
         [client-disconnected?
          (dbg "loop: client-disconnected at count=~a" count)
          (set! generated-tokens (cons prev-token generated-tokens))]
+
+        [(and (= count 1) (= prev-token eos-id))
+         ;; First-token-no-eos: temperature sampling can produce EOS by
+         ;; chance before the model has said anything.  Feed EOS into the
+         ;; model (KV cache gets its entry) but discard it and continue
+         ;; with the next prediction.
+         (dbg "loop: suppressing first-token EOS, continuing decode")
+         (define next-tok
+           (gemma4-generate-step *weights* *cfg*
+                                 (list prev-token) kv-caches
+                                 #:temperature temp))
+         (loop next-tok prev-token 2)]
 
         [(stop-token? prev-token prev-prev)
          (dbg "loop: stop-token at count=~a tok=~a prev=~a"
@@ -336,22 +533,39 @@
     ) ;; let loop
   ) ;; do-generate
 
-  ;; Run decode
-  (do-generate)
+  ;; Run decode — on any exception, still release this request's KV
+  ;; cache before propagating so pinned buffers don't leak.
+  (with-handlers ([exn:fail?
+                   (λ (e)
+                     (free-kv-caches! kv-caches)
+                     (raise e))])
+    (do-generate))
+
+  ;; Release this request's KV cache buffers.  Under refcounted
+  ;; pinning, shared pointers (e.g., with a cached system-prompt
+  ;; snapshot) survive because their other owners still hold pins.
+  (free-kv-caches! kv-caches)
+  (mx-clear-cache!)
 
   ;; Stats
   (dbg "=== generate-completion done === disconnected?=~a tokens=~a"
        client-disconnected? (length generated-tokens))
+  (dbg "arena after request: ~a" (arena-stats))
   (define t-end (current-inexact-milliseconds))
   (define gen-count (length generated-tokens))
   (define gen-tps (/ (* gen-count 1000.0) (max 1.0 (- t-end t1))))
+  (define mem-active (mx-active-memory-mb))
+  (define mem-peak (mx-peak-memory-mb))
   (fprintf (current-error-port)
-           "[~a] prompt=~a tok (~a tok/s) gen=~a tok (~a tok/s) temp=~a~a\n"
+           "[~a] prompt=~a tok (~a tok/s) gen=~a tok (~a tok/s) temp=~a mem=~a/~aMB~a~a\n"
            req-id
            (length token-ids) (~r prompt-tps #:precision 1)
            gen-count (~r gen-tps #:precision 1)
            temp
+           (~r mem-active #:precision 0) (~r mem-peak #:precision 0)
+           (if sys-cache-hit? " [sys-cache]" "")
            (if client-disconnected? " [cancelled]" ""))
+  (mx-reset-peak-memory!)
 
   ;; Clean up generated text — strip trailing turn markers
   (define clean-text
@@ -389,9 +603,11 @@
 ;;    request arrives, we set the previous cancel-box to #t.
 ;;    The gen thread checks it each decode iteration and stops.
 
-(define (start-gen-thread messages max-tokens temperature pipe-out cancel-box)
+(define (start-gen-thread messages max-tokens temperature pipe-out cancel-box
+                         prefill-done-box)
   "Spawn generation thread.  Writes SSE data to pipe-out, closes it when done.
-   Checks cancel-box each iteration; stops if (unbox cancel-box) is #t."
+   Checks cancel-box each iteration; stops if (unbox cancel-box) is #t.
+   Sets prefill-done-box to #t after prefill completes (used by watchdog)."
   (thread
    (λ ()
      (call-with-semaphore inference-lock
@@ -403,11 +619,20 @@
            (with-handlers
              ([exn:fail?
                (λ (e)
+                 (log-warning "gen-thread exception: ~a" (exn-message e))
                  (dbg "gen-thread exception: ~a" (exn-message e)))])
              (generate-completion messages max-tokens temperature pipe-out
-                                  #:cancel-box cancel-box)
+                                  #:cancel-box cancel-box
+                                  #:prefill-done-box prefill-done-box)
            ) ;; with-handlers
          ) ;; unless
+         ;; KV cache for this request was released explicitly inside
+         ;; generate-completion (or its exception handler).  Drain the
+         ;; MLX buffer pool so the freed GPU memory is returned to the
+         ;; OS before the next request starts.
+         (mx-clear-cache!)
+         (dbg "gen-thread: post-request cleanup done, mem=~aMB"
+              (~r (mx-active-memory-mb) #:precision 0))
        ) ;; λ — semaphore body
      ) ;; call-with-semaphore
      (dbg "gen-thread: done, closing pipe-out")
@@ -417,7 +642,7 @@
   ) ;; thread
 ) ;; start-gen-thread
 
-(define (make-pipe-forwarder pipe-in cancel-box)
+(define (make-pipe-forwarder pipe-in cancel-box prefill-done-box)
   "Return an output-proc that forwards pipe-in → client port.
    Closes pipe-in on exit (normal or thread-kill) via dynamic-wind.
    Monitors write progress — if writing to client stalls (TCP buffer
@@ -429,27 +654,33 @@
     (define last-write-ms (box (current-inexact-milliseconds)))
     (define done? (box #f))
 
-    ;; Watchdog thread: if forwarding stalls for >3 seconds,
-    ;; the client likely disconnected.  Set cancel-box to signal
-    ;; gen-thread directly (pipe close alone doesn't work because
-    ;; unlimited pipe buffer absorbs writes silently).
+    ;; Watchdog thread: detects client disconnect by monitoring write
+    ;; progress.  Two phases controlled by prefill-done-box (shared
+    ;; with gen-thread):
+    ;;   1. Prefill phase (prefill-done? = #f): generous 300s timeout
+    ;;      because prefilling 8K+ tokens can take 30+ seconds.
+    ;;   2. Decode phase (prefill-done? = #t): tight 10s timeout
+    ;;      since tokens should arrive every ~60-80ms.
     (define watchdog
       (thread
        (λ ()
          (let loop ()
-           (sleep 1.0)
+           (sleep 2.0)
            (cond
              [(unbox done?)
               (dbg "watchdog: done, exiting")]
              [else
               (define elapsed
                 (- (current-inexact-milliseconds) (unbox last-write-ms)))
-              (dbg "watchdog: elapsed since last write = ~a ms"
-                   (~r elapsed #:precision 0))
+              (define in-prefill? (not (unbox prefill-done-box)))
+              (define timeout (if in-prefill? 300000 10000))
+              (dbg "watchdog: elapsed=~a ms timeout=~a ms phase=~a"
+                   (~r elapsed #:precision 0) timeout
+                   (if in-prefill? "prefill" "decode"))
               (cond
-                [(> elapsed 3000)
-                 (dbg "watchdog: STALL DETECTED (~a ms) — cancelling gen-thread"
-                      (~r elapsed #:precision 0))
+                [(> elapsed timeout)
+                 (dbg "watchdog: STALL DETECTED (~a ms > ~a ms) — cancelling"
+                      (~r elapsed #:precision 0) timeout)
                  ;; Signal gen-thread to stop via cancel-box
                  (set-box! cancel-box #t)
                  ;; Also close pipe-in for cleanup
@@ -469,17 +700,31 @@
       ;; body: read from pipe, write to client
       (λ ()
         (define buf (make-bytes 4096))
+        (define write-failed? (box #f))
         (let loop ()
-          (define n (read-bytes-avail! buf pipe-in))
+          (define n
+            (with-handlers
+              ([exn:fail?
+                (λ (e)
+                  (log-warning "output-proc: READ EXCEPTION: ~a" (exn-message e))
+                  (dbg "output-proc: READ EXCEPTION: ~a" (exn-message e))
+                  eof)])
+              (read-bytes-avail! buf pipe-in)))
           (cond
             [(eof-object? n)
-             (dbg "output-proc: pipe EOF (gen finished)")]
+             (dbg "output-proc: pipe EOF (gen finished or read error)")]
+            [(unbox write-failed?)
+             (dbg "output-proc: skipping, write already failed")]
             [else
              (dbg "output-proc: forwarding ~a bytes to client" n)
              (with-handlers
                ([exn:fail?
                  (λ (e)
-                   (dbg "output-proc: WRITE EXCEPTION: ~a" (exn-message e)))])
+                   (log-warning "output-proc: WRITE EXCEPTION: ~a" (exn-message e))
+                   (dbg "output-proc: WRITE EXCEPTION: ~a" (exn-message e))
+                   (set-box! write-failed? #t)
+                   ;; Signal gen-thread to stop producing
+                   (set-box! cancel-box #t))])
                (write-bytes buf out 0 n)
                (flush-output out)
                (set-box! last-write-ms (current-inexact-milliseconds))
@@ -567,10 +812,15 @@
   (define cancel (box #f))
   (set! *current-cancel* cancel)
 
+  ;; Shared prefill state — gen-thread sets to #t after prefill,
+  ;; watchdog uses it to choose timeout (300s prefill vs 10s decode).
+  (define prefill-done? (box #f))
+
   (define-values (pipe-in pipe-out) (make-pipe))
-  (start-gen-thread messages max-tokens temperature pipe-out cancel)
+  (start-gen-thread messages max-tokens temperature pipe-out cancel
+                     prefill-done?)
   (dbg "returning sse-response with pipe bridge")
-  (sse-response (make-pipe-forwarder pipe-in cancel))
+  (sse-response (make-pipe-forwarder pipe-in cancel prefill-done?))
 ) ;; handle-chat-streaming
 
 (define (handle-chat-non-streaming messages max-tokens temperature)
@@ -645,7 +895,11 @@
 ;; Main
 ;; ============================================================
 
-(define (start-server model-dir host port)
+(define (start-server model-dir host port
+                     #:kv-quant-bits [kv-qbits #f]
+                     #:max-memory-mb [max-mem 50000])
+  (set! *kv-quant-bits* kv-qbits)
+  (set! *max-memory-mb* max-mem)
   ;; Derive model-id from directory name
   (set! model-id
     (let-values ([(_base name _must-be-dir?)
@@ -667,11 +921,20 @@
   (set! *cfg* cfg)
   (set! *weights* weights)
   (set! *model-loaded?* #t)
-  (printf "Model loaded. Peak memory: ")
-  (mx-memory-info)
+  (mx-clear-cache!)
+  (collect-garbage)
+  (printf "Model loaded. Weights: ~a MB (active=~a MB peak=~a MB)\n"
+          (~r (mx-active-memory-mb) #:precision 0)
+          (~r (mx-active-memory-mb) #:precision 0)
+          (~r (mx-peak-memory-mb) #:precision 0))
+  (mx-reset-peak-memory!)
   (flush-output)
 
   ;; Start HTTP server
+  (printf "Memory budget: ~a MB\n" *max-memory-mb*)
+  (when *kv-quant-bits*
+    (printf "KV cache quantization: ~a-bit (group_size=~a)\n"
+            *kv-quant-bits* *kv-quant-gs*))
   (printf "\n  mlx-rkt server ready\n")
   (printf "  http://~a:~a/v1/chat/completions\n" host port)
   (printf "  http://~a:~a/v1/models\n" host port)
@@ -692,6 +955,8 @@
   (define port 8080)
   (define model-dir
     "/Users/cutiedeng/Y2026/M04/D04/gemma-4-31b.test/gemma-4-31b-6bit")
+  (define kv-qbits #f)
+  (define max-mem 50000)
 
   (command-line
    #:program "mlx-rkt-server"
@@ -700,7 +965,13 @@
    ["--host" h "Host to bind (default 127.0.0.1)" (set! host h)]
    ["--port" p "Port (default 8080)" (set! port (string->number p))]
    ["--debug" "Enable debug logging to /tmp/mlx-rkt-debug.log" (init-debug!)]
+   ["--kv-quant-bits" bits "KV cache quantization bits (e.g. 8). Default: disabled"
+    (set! kv-qbits (string->number bits))]
+   ["--max-memory" mb "Max MLX memory in MB (default 50000)"
+    (set! max-mem (string->number mb))]
   ) ;; command-line
 
-  (start-server model-dir host port)
+  (start-server model-dir host port
+                #:kv-quant-bits kv-qbits
+                #:max-memory-mb max-mem)
 ) ;; module+ main

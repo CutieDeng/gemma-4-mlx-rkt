@@ -16,20 +16,139 @@
 ;; Automatic resource management
 ;; ============================================================
 
-(define mlx-guardian (make-will-executor))
+;; Lifetime ownership is fully manual via arena/pin (see below).  There
+;; is NO background will-executor thread freeing MLX arrays:
+;;
+;; 1. MLX's allocator is not thread-safe, so any concurrent
+;;    mlx_array_free with the inference thread corrupts its pool.
+;; 2. MLX's pool recycles addresses — tracking "already freed" by
+;;    integer address caused double-frees when a recycled address
+;;    triggered a stale will callback.
+;;
+;; Every transient array created during a forward pass is registered
+;; in *arena* and freed on arena-sweep!.  Long-lived arrays (KV cache
+;; buffers, system-prompt snapshots) are pinned and freed explicitly
+;; via free-kv-caches!.  Model weights are allocated once at load
+;; time and never freed.
 
-;; Background thread draining the will executor
-(void
- (thread
-  (lambda ()
-    (let loop ()
-      (will-execute mlx-guardian)
-      (loop)))))
+;; ============================================================
+;; Arena + pin — manual memory management for the forward pass
+;; ============================================================
+;;
+;; Problem: MLX operations create new array handles; each forward pass
+;; produces hundreds of intermediates.  Relying on Racket GC to free
+;; them via will-executor is too slow — they accumulate across chunks.
+;;
+;; Solution: scoped "arena" collects all arrays created during a
+;; forward pass.  After mx-eval! materializes the computation, sweep
+;; the arena and free everything except arrays that have been pinned
+;; (KV cache buffers, system prompt snapshots, etc.).
+;;
+;; Inference is serialized via the server's inference-lock, so these
+;; module-level variables don't need mutexes.
+
+(define *arena* (make-hasheq))      ; arrays created since arena-begin!
+(define *arena-active* #f)
+;; Debug counters — zero overhead, inspect via (arena-stats).
+(define *arena-total-allocs* 0)      ; cumulative allocs since startup
+(define *arena-total-frees*  0)      ; cumulative frees via arena-sweep!
+(define *arena-last-sweep-freed* 0)  ; # freed in most recent sweep
+(define *arena-last-sweep-kept*  0)  ; # pinned (kept) in most recent sweep
+(define *orphan-allocs* 0)           ; arrays created with arena inactive
+
+(define (arena-stats)
+  (hash 'active?          *arena-active*
+        'arena-size       (hash-count *arena*)
+        'pinned-size      (hash-count *pinned*)
+        'total-allocs     *arena-total-allocs*
+        'total-frees      *arena-total-frees*
+        'last-sweep-freed *arena-last-sweep-freed*
+        'last-sweep-kept  *arena-last-sweep-kept*
+        'orphan-allocs    *orphan-allocs*))
+;; Pinned map: pointer -> refcount.  Some callers (e.g., clone-kv-caches
+;; for the system-prompt snapshot) share the same mlx_array handle
+;; between multiple logical owners; each owner adds one pin, each
+;; owner removes one pin.  Only when the count drops to zero is the
+;; array eligible for sweeping / freeing.
+(define *pinned* (make-hasheq))
+
+(define (arena-begin!)
+  (when *arena-active*
+    (error 'arena-begin! "nested arena scope — previous scope not swept"))
+  (hash-clear! *arena*)
+  (set! *arena-active* #t))
+
+(define (arena-sweep!)
+  "Free all non-pinned arrays in the arena, then deactivate.
+   Single-threaded — runs on the inference thread, which is the only
+   thread that ever frees MLX arrays."
+  (define freed 0)
+  (define kept 0)
+  (for ([arr (in-hash-keys *arena*)])
+    (cond
+      [(hash-has-key? *pinned* arr)
+       (set! kept (+ kept 1))]
+      [else
+       (mlx_array_free arr)
+       (set! freed (+ freed 1))]))
+  (hash-clear! *arena*)
+  (set! *arena-active* #f)
+  (set! *arena-last-sweep-freed* freed)
+  (set! *arena-last-sweep-kept* kept)
+  (set! *arena-total-frees* (+ *arena-total-frees* freed)))
+
+(define (mx-pin! arr)
+  "Pin an array so it survives arena-sweep!.  Refcounted: multiple
+   owners can pin the same pointer; it stays pinned until every owner
+   calls mx-unpin!."
+  (when arr
+    (hash-update! *pinned* arr add1 0)))
+
+(define (mx-unpin! arr)
+  "Decrement the pin refcount.  When it reaches zero and an arena is
+   active, the array is added to the arena so it gets reclaimed on
+   the next sweep (even if it was allocated in a prior arena scope)."
+  (when arr
+    (define n (hash-ref *pinned* arr 0))
+    (cond
+      [(<= n 1)
+       (hash-remove! *pinned* arr)
+       (when *arena-active*
+         (hash-set! *arena* arr #t))]
+      [else
+       (hash-set! *pinned* arr (sub1 n))])))
+
+(define (mx-pinned? arr)
+  (and arr (hash-has-key? *pinned* arr)))
+
+;; Release an array owned by a long-lived struct (e.g., KV cache at
+;; request end).  Decrements the pin refcount; only frees the
+;; underlying mlx_array when no other owner still pins it.
+(define (mx-release! arr)
+  (when arr
+    (mx-unpin! arr)
+    (unless (mx-pinned? arr)
+      (mx-free! arr))))
 
 (define (register-array! p)
-  (will-register mlx-guardian p
-                 (lambda (p) (mlx_array_free p)))
+  (set! *arena-total-allocs* (+ *arena-total-allocs* 1))
+  (cond
+    [*arena-active*
+     (hash-set! *arena* p #t)]
+    [else
+     ;; Array was created while no arena was active — it has no
+     ;; owner and will leak unless the caller explicitly frees it.
+     ;; Track a counter so we can diagnose unexpected leaks.
+     (set! *orphan-allocs* (+ *orphan-allocs* 1))])
   p)
+
+;; Explicit free — used by arena-sweep! and by free-kv-caches! /
+;; mx-release! for long-lived arrays.  Only the inference thread
+;; ever calls this; the background will-executor finalizer was
+;; removed to avoid thread-unsafe mlx_array_free races.
+(define (mx-free! arr)
+  (when arr
+    (mlx_array_free arr)))
 
 ;; ============================================================
 ;; Default stream (GPU)
@@ -435,6 +554,27 @@
                    (make-optional-dtype #f)  ; no dtype override
                    default-stream)
   (read-result res))
+
+;; ============================================================
+;; Quantize
+;; ============================================================
+
+(define (mx-quantize arr #:group-size [gs 64] #:bits [bits 8])
+  ;; mlx_quantize takes mlx_vector_array* (output pointer), not by-value
+  (define buf (malloc _pointer))
+  (ptr-set! buf _pointer #f)
+  (mlx_quantize* buf arr
+                 (make-optional-int gs)
+                 (make-optional-int bits)
+                 "affine"
+                 null-array       ; no global_scale
+                 default-stream)
+  (define vec (ptr-ref buf _pointer))
+  (define quantized (mx-vector-array-get vec 0))
+  (define scales    (mx-vector-array-get vec 1))
+  (define biases    (mx-vector-array-get vec 2))
+  (mlx_vector_array_free vec)
+  (values quantized scales biases))
 
 ;; ============================================================
 ;; I/O — load safetensors
